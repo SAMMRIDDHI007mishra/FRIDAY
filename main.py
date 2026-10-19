@@ -4,6 +4,17 @@ from commands.date_commands import get_date
 
 from memory import remember, recall, forget
 
+from config import load_config, save_config
+from pathlib import Path
+
+config = load_config()
+if not Path("config.json").exists():
+    save_config(config)
+    
+ASSISTANT_NAME = config["assistant_name"]
+USER_NAME = config["user_name"]
+PERSONALITY = config["personality"]
+
 def clean_command(command):
     command = command.lower()
     command = command.strip()
@@ -76,10 +87,10 @@ def process_command(command):
         print("FRIDAY: I am functioning perfectly. Thank you for asking.")
 
     elif intent == "identity":
-        print("FRIDAY: My name is FRIDAY.")
+        print("FRIDAY: My name is", ASSISTANT_NAME + ".")
 
     elif intent == "user_name":
-        print("FRIDAY: Your name is Samriddhi.")
+        print("FRIDAY: Your name is", USER_NAME + ".")
 
     elif intent == "time":
         print("FRIDAY: The current time is", get_time())
@@ -141,7 +152,7 @@ def process_command(command):
 
 def main():
 
-    greet()
+    greet(ASSISTANT_NAME)
 
     while True:
 

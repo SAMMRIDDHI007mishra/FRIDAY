@@ -12,26 +12,27 @@ This project is being developed step by step, with each version introducing a ne
 
 ## 🚀 Current Version
 
-**FRIDAY v0.4 — Persistent Memory System**
+**FRIDAY v0.5 — Configurable Identity & Personality**
 
 FRIDAY currently runs as a Python command-line assistant.
 
-The v0.4 architecture introduces a basic persistent memory system that allows FRIDAY to:
+The v0.5 architecture builds on the persistent memory system introduced in v0.4 and adds basic configuration for FRIDAY's identity and behavior.
 
-- Store information
-- Recall stored information
-- Forget stored information
-- Preserve memories after restarting the program
+FRIDAY can now use configuration settings for:
 
-FRIDAY uses a local JSON file to store memories, while the memory logic is separated into its own `memory.py` module.
+- Assistant name
+- User name
+- Personality setting
 
-The current memory system uses a simple key-value structure. This provides the foundation for developing more advanced and intelligent memory systems in future versions.
+The configuration logic is separated into its own `config.py` module, while the settings are stored locally in `config.json`.
+
+The personality setting is currently a configuration value and does not yet control FRIDAY's response behavior. More advanced personality and behavior systems will be developed in future versions.
 
 ---
 
 ## ✨ Current Features
 
-FRIDAY v0.4 can:
+FRIDAY v0.5 can:
 
 - Greet the user
 - Understand different forms of basic commands
@@ -40,24 +41,39 @@ FRIDAY v0.4 can:
 - Tell the current time
 - Tell the current date
 - Respond with the user's name
-- Identify itself as FRIDAY
+- Identify itself by its configured name
+- Use a configurable assistant name
+- Use a configurable user name
+- Store a configurable personality setting
 - Respond to basic conversations
 - Display available capabilities
 - Store information in persistent memory
 - Recall previously stored information
 - Forget stored information
-- - Preserve stored memories after restarting FRIDAY
+- Preserve stored memories after restarting FRIDAY
 - Shut down when requested
 
-### 🧠 Memory Examples
+---
+
+## 🧠 Memory System
+
+FRIDAY uses a local JSON file to store memories.
+
+The memory logic is separated into its own `memory.py` module.
+
+The current memory system uses a simple key-value structure. This provides the foundation for developing more advanced and intelligent memory systems in future versions.
+
+### Memory Examples
 
 ```text
-remember favorite color is blue
+You: remember favorite color is blue
 
 FRIDAY: I'll remember that.
+
 You: what do you remember about favorite color
 
 FRIDAY: favorite color is blue.
+
 You: forget favorite color
 
 FRIDAY: I have forgotten that.

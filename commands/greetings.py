@@ -1,4 +1,4 @@
-def greet():
-    print("FRIDAY: Hello! I am FRIDAY version 0.4")
-    print("FRIDAY: How can i assist you today?")
+def greet(assistant_name):
+    print("FRIDAY: Hello! I am", assistant_name + ".")
+    print("FRIDAY: How can I assist you today?")
     print("Type 'help' to see available commands.")

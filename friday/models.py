@@ -12,3 +12,4 @@ class EngineResponse:
     text: str
     intent: str
     should_exit: bool = False
+    provider: str = "rules"

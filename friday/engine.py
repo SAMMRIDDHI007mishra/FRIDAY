@@ -1,4 +1,4 @@
-"""Core command-processing engine for FRIDAY, decoupled from terminal I/O."""
+"""Core command-processing engine for FRIDAY, combining deterministic rules and LLM reasoning."""
 
 from __future__ import annotations
 
@@ -11,20 +11,27 @@ from commands.date_commands import get_date
 from commands.greetings import get_greeting
 from commands.time_commands import get_time
 from config import CONFIG_FILE, load_config, save_config
+from friday.brain.base import ChatMessage, LLMProvider, LLMProviderError
+from friday.brain.context import ConversationContext
+from friday.brain.factory import create_provider
+from friday.brain.prompts import build_system_prompt
 from friday.models import EngineResponse
-from memory import MEMORY_FILE, forget, recall, remember
+from memory import MEMORY_FILE, forget, load_memory, recall, remember
 
 logger = logging.getLogger(__name__)
 
 
 class FridayEngine:
-    """Processes user inputs and returns structured responses without direct I/O."""
+    """Processes user inputs using an optional LLMProvider with offline rule-based fallback."""
 
     def __init__(
         self,
         config: dict[str, Any] | None = None,
         config_path: Path = CONFIG_FILE,
         memory_path: Path = MEMORY_FILE,
+        provider: LLMProvider | None = None,
+        auto_discover_provider: bool = True,
+        context_max_messages: int = 20,
     ) -> None:
         self.config_path = config_path
         self.memory_path = memory_path
@@ -39,6 +46,21 @@ class FridayEngine:
         self.assistant_name: str = str(self.config.get("assistant_name", "FRIDAY"))
         self.user_name: str = str(self.config.get("user_name", "Samriddhi"))
         self.personality: str = str(self.config.get("personality", "friendly"))
+
+        if provider is not None:
+            self.provider: LLMProvider | None = provider
+        elif auto_discover_provider:
+            self.provider = create_provider(self.config)
+        else:
+            self.provider = None
+
+        self.context = ConversationContext(max_messages=context_max_messages)
+
+    def active_provider_name(self) -> str:
+        """Return the active LLM provider name, or 'rules' when running offline."""
+        if self.provider is not None and self.provider.is_available():
+            return self.provider.name
+        return "rules"
 
     def greeting(self) -> str:
         """Return the startup greeting message for the configured assistant name."""
@@ -117,6 +139,47 @@ class FridayEngine:
 
         return normalized_key, raw_value
 
+    def _build_system_prompt(self) -> str:
+        """Construct a system prompt reflecting identity, personality, and stored memories."""
+        memories = load_memory(self.memory_path)
+        return build_system_prompt(
+            assistant_name=self.assistant_name,
+            user_name=self.user_name,
+            personality=self.personality,
+            memories=memories,
+        )
+
+    def _respond_with_llm(self, command: str, intent_label: str) -> EngineResponse | None:
+        """Send user input to the configured LLMProvider, returning None on unavailability or error."""
+        if self.provider is None or not self.provider.is_available():
+            return None
+
+        pending_user = ChatMessage(role="user", content=command)
+        messages = [
+            *self.context.get_messages(system_prompt=self._build_system_prompt()),
+            pending_user,
+        ]
+
+        try:
+            brain_response = self.provider.generate(messages)
+        except LLMProviderError as exc:
+            logger.warning("LLM provider '%s' failed; falling back to rules: %s", self.provider.name, exc)
+            return None
+
+        reply_text = brain_response.text or "I didn't receive a response from my language model."
+        self.context.add_user_message(command)
+        self.context.add_assistant_message(reply_text)
+        return EngineResponse(
+            text=reply_text,
+            intent=intent_label,
+            provider=brain_response.provider or self.provider.name,
+        )
+
+    def _record_rule_turn(self, command: str, reply: str) -> None:
+        """Keep short-term context updated even when a deterministic rule handles the request."""
+        self.context.add_user_message(command)
+        self.context.add_assistant_message(reply)
+
     def process_command(self, command: str) -> EngineResponse:
         """Process one user command and return a structured EngineResponse."""
         intent = self.get_intent(command)
@@ -128,50 +191,44 @@ class FridayEngine:
                 intent=intent,
             )
 
-        if intent == "greeting":
-            return EngineResponse(text="Hello! How are you?", intent=intent)
-
-        if intent == "status":
+        if intent == "exit":
             return EngineResponse(
-                text="I am functioning perfectly. Thank you for asking.",
+                text="Goodbye. Shutting down.",
                 intent=intent,
+                should_exit=True,
             )
 
         if intent == "identity":
-            return EngineResponse(
-                text=f"My name is {self.assistant_name}.",
-                intent=intent,
-            )
+            reply = f"My name is {self.assistant_name}."
+            self._record_rule_turn(command, reply)
+            return EngineResponse(text=reply, intent=intent)
 
         if intent == "user_name":
-            return EngineResponse(
-                text=f"Your name is {self.user_name}.",
-                intent=intent,
-            )
+            reply = f"Your name is {self.user_name}."
+            self._record_rule_turn(command, reply)
+            return EngineResponse(text=reply, intent=intent)
 
         if intent == "time":
-            return EngineResponse(
-                text=f"The current time is {get_time()}",
-                intent=intent,
-            )
+            reply = f"The current time is {get_time()}"
+            self._record_rule_turn(command, reply)
+            return EngineResponse(text=reply, intent=intent)
 
         if intent == "date":
-            return EngineResponse(
-                text=f"Today's date is {get_date()}",
-                intent=intent,
-            )
+            reply = f"Today's date is {get_date()}"
+            self._record_rule_turn(command, reply)
+            return EngineResponse(text=reply, intent=intent)
 
         if intent == "help":
+            mode = self.active_provider_name()
             help_text = "\n".join(
                 [
                     f"{self.assistant_name} can currently:",
-                    "- Greet you",
+                    f"(Brain mode: {mode})",
+                    "- Greet you and hold natural conversations (when an LLM provider is active)",
                     "- Tell you the time",
                     "- Tell you the date",
-                    "- Tell you your name",
-                    "- Tell you about itself",
+                    "- Tell you your name and identity",
                     "- Remember, recall, and forget facts (e.g., 'remember favorite color is blue')",
-                    "- Respond to basic conversations",
                     "- Shut down when asked",
                 ]
             )
@@ -186,30 +243,43 @@ class FridayEngine:
                 )
             key, value = pair
             remember(key, value, memory_path=self.memory_path)
-            return EngineResponse(text="I'll remember that.", intent=intent)
+            reply = "I'll remember that."
+            self._record_rule_turn(command, reply)
+            return EngineResponse(text=reply, intent=intent)
 
         if intent == "recall":
             key = self.clean_command(command).replace("what do you remember about ", "", 1).strip()
             value = recall(key, memory_path=self.memory_path)
             if value is not None:
-                return EngineResponse(text=f"{key} is {value}.", intent=intent)
+                reply = f"{key} is {value}."
+                self._record_rule_turn(command, reply)
+                return EngineResponse(text=reply, intent=intent)
             return EngineResponse(text="I don't remember that yet.", intent=intent)
 
         if intent == "forget":
             key = self.clean_command(command).replace("forget ", "", 1).strip()
             if forget(key, memory_path=self.memory_path):
-                return EngineResponse(text="I have forgotten that.", intent=intent)
+                reply = "I have forgotten that."
+                self._record_rule_turn(command, reply)
+                return EngineResponse(text=reply, intent=intent)
             return EngineResponse(text="I don't have that memory.", intent=intent)
 
+        # Conversational intents & open-ended natural language: use LLM if available, else rule fallback.
+        if intent in ("greeting", "status", "thanks", "unknown"):
+            llm_label = "llm" if intent == "unknown" else intent
+            llm_response = self._respond_with_llm(command, intent_label=llm_label)
+            if llm_response is not None:
+                return llm_response
+
+        if intent == "greeting":
+            return EngineResponse(text="Hello! How are you?", intent=intent)
+        if intent == "status":
+            return EngineResponse(
+                text="I am functioning perfectly. Thank you for asking.",
+                intent=intent,
+            )
         if intent == "thanks":
             return EngineResponse(text="You're welcome.", intent=intent)
-
-        if intent == "exit":
-            return EngineResponse(
-                text="Goodbye. Shutting down.",
-                intent=intent,
-                should_exit=True,
-            )
 
         return EngineResponse(
             text="I am sorry, I don't understand that yet.",

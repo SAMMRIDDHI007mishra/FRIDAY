@@ -1,0 +1,66 @@
+"""Provider-independent interfaces and data structures for FRIDAY's AI brain."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+Role = Literal["system", "user", "assistant", "tool"]
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """Represents a structured tool invocation requested by a model."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    """A single turn or tool message in FRIDAY's conversation context."""
+
+    role: Role
+    content: str
+    tool_call_id: str | None = None
+    tool_name: str | None = None
+    tool_calls: tuple[ToolCall, ...] = ()
+
+
+@dataclass(frozen=True)
+class BrainResponse:
+    """Normalized output returned by any LLMProvider implementation."""
+
+    text: str
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    provider: str = ""
+    model: str = ""
+    raw_error: str | None = None
+
+
+class LLMProviderError(RuntimeError):
+    """Raised when an LLM provider encounters a transport or API error."""
+
+
+class LLMProvider(ABC):
+    """Abstract interface that all AI model providers must implement."""
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        """Short identifier for this provider (e.g., 'gemini', 'ollama')."""
+
+    @abstractmethod
+    def is_available(self) -> bool:
+        """Return True if this provider is configured and ready to accept requests."""
+
+    @abstractmethod
+    def generate(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.7,
+    ) -> BrainResponse:
+        """Generate a response (and optional tool calls) from conversation messages."""

@@ -20,6 +20,7 @@ def _make_engine(
         },
         config_path=tmp_path / "config.json",
         memory_path=tmp_path / "memory.json",
+        auto_discover_provider=False,
     )
 
 

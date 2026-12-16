@@ -224,6 +224,8 @@ def create_workstation_app(
                 "text": res.text,
                 "intent": res.intent,
                 "provider": res.provider,
+                "model": res.model,
+                "error": res.error,
                 "tools_used": list(res.tools_used),
                 "should_exit": res.should_exit,
             }
@@ -261,12 +263,23 @@ def create_workstation_app(
     def api_diagnostics():
         sys_res = get_system_status()
         alerts = [asdict(a) for a in active_proactive.evaluate_once()]
+        b_status = active_engine.brain_status()
+        mem_records = active_engine.memory_store.list_all(limit=500)
         return jsonify(
             {
                 "assistant_name": active_engine.assistant_name,
                 "user_name": active_engine.user_name,
                 "personality": active_engine.personality,
+                "brain": b_status,
                 "brain_provider": active_engine.active_provider_name(),
+                "brain_connected": b_status["connected"],
+                "brain_model": b_status["model"],
+                "brain_error": b_status["last_error"],
+                "conversation_turns": len(active_engine.context),
+                "memory_enabled": active_engine.memory_store.enabled,
+                "memory_count": len(mem_records),
+                "voice": active_voice.status(),
+                "vision": active_vision.status(),
                 "system": sys_res.data,
                 "system_text": sys_res.output,
                 "agents": orchestrator.list_agents(),

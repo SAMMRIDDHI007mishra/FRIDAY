@@ -152,8 +152,28 @@ async function pollEvents() {
 async function refreshDiagnostics() {
   try {
     const data = await fetchJson("/api/diagnostics");
-    brainBadge.textContent = `Brain: ${data.brain_provider}`;
-    diagnosticsBox.textContent = data.system_text;
+    const brain = data.brain || {};
+    const modelSuffix = data.brain_model ? ` (${data.brain_model})` : "";
+    if (data.brain_connected) {
+      brainBadge.textContent = `Brain: ${data.brain_provider}${modelSuffix} • Connected`;
+      brainBadge.className = "badge badge-active";
+    } else if (brain.configured && data.brain_error) {
+      brainBadge.textContent = `Brain: ${data.brain_provider} FAILED (Fallback: rules)`;
+      brainBadge.className = "badge badge-live";
+    } else {
+      brainBadge.textContent = `Brain: ${data.brain_provider} (Offline Rules)`;
+      brainBadge.className = "badge";
+    }
+
+    const lines = [
+      data.system_text,
+      `Brain: ${brain.provider || data.brain_provider} | Connected: ${Boolean(data.brain_connected)} | Model: ${data.brain_model || "none"}`,
+      `Conversation Context: ${data.conversation_turns ?? 0} message(s) | Memory: ${data.memory_count ?? 0} stored (${data.memory_enabled ? "enabled" : "disabled"})`,
+    ];
+    if (brain.notice) lines.push(`Model Notice: ${brain.notice}`);
+    if (data.brain_error) lines.push(`Brain Error: ${data.brain_error}`);
+    diagnosticsBox.textContent = lines.join("\n");
+
     proactiveToggle.checked = Boolean(data.proactive.enabled);
     alertsBox.textContent = data.alerts.length
       ? data.alerts.map((a) => `[${a.severity.toUpperCase()}] ${a.message}`).join("\n")
@@ -360,8 +380,10 @@ chatForm.addEventListener("submit", async (e) => {
       body: JSON.stringify({ message: msg }),
     });
     const toolsText = res.tools_used.length ? `tools: ${res.tools_used.join(", ")}` : "";
-    lastIntent.textContent = `Intent: ${res.intent} (${res.provider})`;
+    const modelLabel = res.model ? ` / ${res.model}` : "";
+    lastIntent.textContent = `Intent: ${res.intent} (${res.provider}${modelLabel})`;
     appendMessage("assistant", res.text, toolsText);
+    refreshDiagnostics();
     refreshTools();
     refreshMemories(document.getElementById("memory-query").value.trim());
   } catch (err) {

@@ -33,10 +33,23 @@ class OllamaProvider(LLMProvider):
         self.model = (model or os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)).strip()
         self.timeout_seconds = timeout_seconds
         self._transport = transport
+        self.last_error: str | None = None
+        self.connected: bool = False
 
     @property
     def name(self) -> str:
         return "ollama"
+
+    def status_info(self) -> dict[str, Any]:
+        avail = self.is_available()
+        return {
+            "provider": self.name,
+            "configured": avail,
+            "connected": avail and self.last_error is None,
+            "model": self.model,
+            "last_error": self.last_error,
+            "notice": None,
+        }
 
     def is_available(self) -> bool:
         try:

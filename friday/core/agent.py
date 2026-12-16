@@ -19,6 +19,7 @@ class AgentRunResult:
     text: str
     provider: str
     steps_taken: int
+    model: str = ""
     tools_used: list[str] = field(default_factory=list)
     terminated_early: bool = False
 
@@ -54,8 +55,10 @@ class AgentLoop:
         seen_calls: set[tuple[str, str]] = set()
         tools_used: list[str] = []
 
+        last_model = ""
         for step in range(1, self.max_steps + 1):
             brain_response = self.provider.generate(working_messages, tools=tool_declarations)
+            last_model = brain_response.model or last_model
 
             # No tool calls requested: model produced its final response.
             if not brain_response.tool_calls:
@@ -63,6 +66,7 @@ class AgentLoop:
                 return AgentRunResult(
                     text=final_text,
                     provider=brain_response.provider or self.provider.name,
+                    model=last_model,
                     steps_taken=step,
                     tools_used=tools_used,
                 )
@@ -85,6 +89,7 @@ class AgentLoop:
                             or f"Stopped repeating '{tc.name}' to prevent an infinite tool loop."
                         ),
                         provider=brain_response.provider or self.provider.name,
+                        model=last_model,
                         steps_taken=step,
                         tools_used=tools_used,
                         terminated_early=True,
@@ -129,6 +134,7 @@ class AgentLoop:
         return AgentRunResult(
             text=summary_text or "Reached the maximum tool execution steps for this turn.",
             provider=self.provider.name,
+            model=last_model,
             steps_taken=self.max_steps,
             tools_used=tools_used,
             terminated_early=True,

@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 class FridayEngine:
-    """Processes user inputs using permissioned tools and an optional LLMProvider with rule fallback."""
+    """Processes user inputs using an LLMProvider + permissioned tools with honest rule fallback."""
 
     def __init__(
         self,
@@ -88,6 +88,7 @@ class FridayEngine:
         else:
             self.provider = None
 
+        self.last_brain_error: str | None = None
         self.registry = registry or build_default_registry(
             memory_path=self.memory_path,
             memory_store=self.memory_store,
@@ -104,25 +105,70 @@ class FridayEngine:
         self.registry.set_confirmation_callback(callback)
 
     def active_provider_name(self) -> str:
-        """Return the active LLM provider name, or 'rules' when running offline."""
-        if self.provider is not None and self.provider.is_available():
+        """Return the active LLM provider name, or 'rules' when offline or disconnected."""
+        if self.provider is not None and self.provider.is_available() and self.last_brain_error is None:
             return self.provider.name
         return "rules"
+
+    def brain_status(self) -> dict[str, Any]:
+        """Return detailed, truthful AI brain connection and model diagnostics."""
+        if self.provider is None:
+            return {
+                "provider": "rules",
+                "configured": False,
+                "connected": False,
+                "model": "",
+                "last_error": "No LLM provider configured (set GEMINI_API_KEY in .env or run Ollama).",
+                "notice": None,
+                "fallback_active": True,
+            }
+
+        info = dict(self.provider.status_info())
+        err = self.last_brain_error or info.get("last_error")
+        connected = bool(info.get("connected", False)) and err is None
+        return {
+            "provider": self.provider.name if connected or info.get("configured") else "rules",
+            "active_mode": self.provider.name if connected else "rules",
+            "configured": bool(info.get("configured", False)),
+            "connected": connected,
+            "model": str(info.get("model", "")),
+            "last_error": err,
+            "notice": info.get("notice"),
+            "fallback_active": not connected,
+        }
+
+    def verify_brain(self) -> tuple[bool, str | None]:
+        """Optionally verify remote LLM connectivity on startup without crashing offline."""
+        if self.provider is None or not self.provider.is_available():
+            return False, "No LLM provider configured."
+        if hasattr(self.provider, "verify_connection"):
+            ok, err = self.provider.verify_connection()
+            self.last_brain_error = None if ok else err
+            return ok, err
+        return True, None
 
     def greeting(self) -> str:
         """Return the startup greeting message for the configured assistant name."""
         return get_greeting(self.assistant_name)
 
     def _strip_assistant_prefix(self, text: str) -> str:
-        """Remove a leading '<assistant_name> ' (or 'hey/ok/hi <assistant_name> ') prefix case-insensitively."""
+        """Remove leading/trailing '<assistant_name>' addressing tokens case-insensitively."""
         name = re.escape(self.assistant_name)
-        return re.sub(
-            rf"^(?:(?:hey|ok|okay|hi)[\s,]+)?{name}[\s,.:;!?-]+",
+        stripped = re.sub(
+            rf"^(?:(?:hey|ok|okay|hi)[\s,]+)?{name}(?:[\s,.:;!?-]+|$)",
             "",
             text.strip(),
             count=1,
             flags=re.IGNORECASE,
         )
+        stripped = re.sub(
+            rf"[\s,]+{name}[\s.!?]*$",
+            "",
+            stripped.strip(),
+            count=1,
+            flags=re.IGNORECASE,
+        )
+        return stripped.strip()
 
     def clean_command(self, command: str) -> str:
         """Normalize user input for deterministic intent matching."""
@@ -133,7 +179,7 @@ class FridayEngine:
         return cleaned
 
     def get_intent(self, command: str) -> str:
-        """Identify deterministic command intents before falling back to the agent loop."""
+        """Identify deterministic command intents for fast tools or offline rule fallback."""
         cleaned = self.clean_command(command)
 
         if not cleaned:
@@ -231,7 +277,7 @@ class FridayEngine:
         )
 
     def _respond_with_agent(self, command: str, intent_label: str) -> EngineResponse | None:
-        """Run the bounded AgentLoop when an LLMProvider is available."""
+        """Run the bounded AgentLoop when an LLMProvider is configured."""
         if self.provider is None or not self.provider.is_available():
             return None
 
@@ -247,6 +293,7 @@ class FridayEngine:
                 user_input=command,
             )
         except LLMProviderError as exc:
+            self.last_brain_error = str(exc)
             logger.warning(
                 "LLM provider '%s' failed; falling back to rules: %s",
                 self.provider.name,
@@ -254,12 +301,14 @@ class FridayEngine:
             )
             return None
 
+        self.last_brain_error = None
         self.context.add_user_message(command)
         self.context.add_assistant_message(run_result.text)
         return EngineResponse(
             text=run_result.text,
             intent=intent_label,
             provider=run_result.provider,
+            model=run_result.model or str(getattr(self.provider, "model", "")),
             tools_used=tuple(run_result.tools_used),
         )
 
@@ -286,16 +335,7 @@ class FridayEngine:
                 should_exit=True,
             )
 
-        if intent == "identity":
-            reply = f"My name is {self.assistant_name}."
-            self._record_rule_turn(command, reply)
-            return EngineResponse(text=reply, intent=intent)
-
-        if intent == "user_name":
-            reply = f"Your name is {self.user_name}."
-            self._record_rule_turn(command, reply)
-            return EngineResponse(text=reply, intent=intent)
-
+        # Tool-backed & memory fast-paths (also usable offline)
         if intent == "time":
             reply = f"The current time is {get_time()}"
             self._record_rule_turn(command, reply)
@@ -345,7 +385,6 @@ class FridayEngine:
                     return EngineResponse(text=res.output, intent=intent, tools_used=("open_approved_app",))
                 if res.data.get("cancelled") or res.data.get("requires_confirmation"):
                     return EngineResponse(text=res.error or res.output, intent=intent, tools_used=("open_approved_app",))
-            # If not a simple app name (e.g. "open project"), let LLM handle it if available.
             agent_response = self._respond_with_agent(command, intent_label="llm")
             if agent_response is not None:
                 return agent_response
@@ -365,25 +404,6 @@ class FridayEngine:
                 intent=intent,
                 tools_used=("calculate",),
             )
-
-        if intent == "help":
-            mode = self.active_provider_name()
-            help_text = "\n".join(
-                [
-                    f"{self.assistant_name} can currently:",
-                    f"(Brain mode: {mode} | Registered tools: {len(self.registry.list_tools())})",
-                    "- Voice input & natural spoken replies (run 'python main.py --voice' or use the Workstation UI)",
-                    "- Greet you and hold multi-turn conversations (when an LLM provider is active)",
-                    "- Tell you the time and date",
-                    "- Check system status, battery, and running processes ('check battery', 'what is running')",
-                    "- Calculate math expressions safely ('calculate (12 * 4) + sqrt(16)')",
-                    "- Search/read/write permitted files & PDFs and open approved apps with confirmation",
-                    "- Inspect webcam faces, gestures, and objects when camera is enabled ('what do you see')",
-                    "- Remember, recall, and forget structured facts (plus relevance search)",
-                    "- Shut down when asked",
-                ]
-            )
-            return EngineResponse(text=help_text, intent=intent)
 
         if intent == "remember":
             pair = self._extract_remember_pair(command)
@@ -426,21 +446,64 @@ class FridayEngine:
                 return EngineResponse(text=reply, intent=intent)
             return EngineResponse(text="I don't have that memory.", intent=intent)
 
-        if intent in ("greeting", "status", "thanks", "unknown"):
-            llm_label = "llm" if intent == "unknown" else intent
-            agent_response = self._respond_with_agent(command, intent_label=llm_label)
-            if agent_response is not None:
-                return agent_response
+        # Primary AI Brain: route all conversational queries (including greetings, identity, help, open-ended)
+        # through the configured LLM provider whenever available!
+        llm_label = "llm" if intent == "unknown" else intent
+        agent_response = self._respond_with_agent(command, intent_label=llm_label)
+        if agent_response is not None:
+            return agent_response
+
+        # Honest fallback when LLM is unconfigured or failed
+        if intent == "identity":
+            reply = f"My name is {self.assistant_name}."
+            self._record_rule_turn(command, reply)
+            return EngineResponse(text=reply, intent=intent, error=self.last_brain_error)
+
+        if intent == "user_name":
+            reply = f"Your name is {self.user_name}."
+            self._record_rule_turn(command, reply)
+            return EngineResponse(text=reply, intent=intent, error=self.last_brain_error)
+
+        if intent == "help":
+            mode = self.active_provider_name()
+            help_text = "\n".join(
+                [
+                    f"{self.assistant_name} can currently:",
+                    f"(Brain mode: {mode} | Registered tools: {len(self.registry.list_tools())})",
+                    "- Voice input & natural spoken replies (run 'python main.py --voice' or use the Workstation UI)",
+                    "- Greet you and hold multi-turn conversations (when an LLM provider is active)",
+                    "- Tell you the time and date",
+                    "- Check system status, battery, and running processes ('check battery', 'what is running')",
+                    "- Calculate math expressions safely ('calculate (12 * 4) + sqrt(16)')",
+                    "- Search/read/write permitted files & PDFs and open approved apps with confirmation",
+                    "- Inspect webcam faces, gestures, and objects when camera is enabled ('what do you see')",
+                    "- Remember, recall, and forget structured facts (plus relevance search)",
+                    "- Shut down when asked",
+                ]
+            )
+            return EngineResponse(text=help_text, intent=intent, error=self.last_brain_error)
 
         if intent == "greeting":
-            return EngineResponse(text="Hello! How are you?", intent=intent)
+            return EngineResponse(text="Hello! How are you?", intent=intent, error=self.last_brain_error)
         if intent == "status":
             return EngineResponse(
                 text="I am functioning perfectly. Thank you for asking.",
                 intent=intent,
+                error=self.last_brain_error,
             )
         if intent == "thanks":
-            return EngineResponse(text="You're welcome.", intent=intent)
+            return EngineResponse(text="You're welcome.", intent=intent, error=self.last_brain_error)
+
+        if self.last_brain_error:
+            return EngineResponse(
+                text=(
+                    f"My AI brain ({self.provider.name if self.provider else 'LLM'}) failed: "
+                    f"{self.last_brain_error}. Running in offline rules fallback."
+                ),
+                intent=intent,
+                provider="rules",
+                error=self.last_brain_error,
+            )
 
         return EngineResponse(
             text="I am sorry, I don't understand that yet.",

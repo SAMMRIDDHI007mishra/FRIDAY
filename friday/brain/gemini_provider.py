@@ -1,12 +1,14 @@
-"""Google Gemini API provider implementing FRIDAY's LLMProvider interface."""
+"""Google Gemini API provider using the official google-genai SDK (and httpx transport for tests)."""
 
 from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 import httpx
+from dotenv import load_dotenv
 
 from friday.brain.base import (
     BrainResponse,
@@ -18,12 +20,28 @@ from friday.brain.base import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+)
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _sanitize_error(message: str, secret: str) -> str:
+    if secret and secret in message:
+        return message.replace(secret, "[REDACTED]")
+    return message
+
+
+def _is_model_unavailable_error(status_code: int | None, message: str) -> bool:
+    msg = message.lower()
+    return status_code == 404 or "no longer available" in msg or "not found" in msg
 
 
 class GeminiProvider(LLMProvider):
-    """Calls the Gemini generateContent REST API using httpx."""
+    """Calls Google Gemini using the official google-genai SDK (with httpx fallback for MockTransport tests)."""
 
     def __init__(
         self,
@@ -32,10 +50,20 @@ class GeminiProvider(LLMProvider):
         timeout_seconds: float = 30.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
+        if api_key is None and not os.getenv("GEMINI_API_KEY"):
+            env_file = _PROJECT_ROOT / ".env"
+            if env_file.exists():
+                load_dotenv(dotenv_path=env_file, override=False)
+
         self._api_key = (api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")).strip()
         self.model = model.strip() or DEFAULT_GEMINI_MODEL
         self.timeout_seconds = timeout_seconds
         self._transport = transport
+        self._sdk_client = None
+
+        self.last_error: str | None = None
+        self.model_notice: str | None = None
+        self.connected: bool = False
 
     @property
     def name(self) -> str:
@@ -43,6 +71,48 @@ class GeminiProvider(LLMProvider):
 
     def is_available(self) -> bool:
         return bool(self._api_key)
+
+    def status_info(self) -> dict[str, Any]:
+        return {
+            "provider": self.name,
+            "configured": self.is_available(),
+            "connected": self.connected if self.last_error is None else False,
+            "model": self.model,
+            "last_error": self.last_error,
+            "notice": self.model_notice,
+        }
+
+    def _get_sdk_client(self):
+        if self._sdk_client is None:
+            from google import genai
+            from google.genai import types
+
+            timeout_ms = max(1000, int(self.timeout_seconds * 1000))
+            self._sdk_client = genai.Client(
+                api_key=self._api_key,
+                http_options=types.HttpOptions(timeout=timeout_ms),
+            )
+        return self._sdk_client
+
+    def verify_connection(self) -> tuple[bool, str | None]:
+        """Verify Gemini generateContent works at startup (triggering model failover if needed)."""
+        if not self.is_available():
+            self.connected = False
+            self.last_error = "GEMINI_API_KEY is not configured in environment or .env."
+            return False, self.last_error
+
+        try:
+            self.generate(
+                [ChatMessage(role="user", content="Reply with OK.")],
+                tools=None,
+                temperature=0.0,
+            )
+            return True, None
+        except Exception as exc:  # noqa: BLE001
+            err = _sanitize_error(str(exc), self._api_key)
+            self.connected = False
+            self.last_error = err
+            return False, err
 
     def _build_payload(
         self,
@@ -64,7 +134,12 @@ class GeminiProvider(LLMProvider):
                 if msg.content:
                     parts.append({"text": msg.content})
                 for tc in msg.tool_calls:
-                    parts.append({"functionCall": {"name": tc.name, "args": tc.arguments}})
+                    fc_part: dict[str, Any] = {
+                        "functionCall": {"name": tc.name, "args": tc.arguments}
+                    }
+                    if tc.thought_signature:
+                        fc_part["thoughtSignature"] = tc.thought_signature
+                    parts.append(fc_part)
                 if parts:
                     contents.append({"role": "model", "parts": parts})
             elif msg.role == "tool":
@@ -92,16 +167,14 @@ class GeminiProvider(LLMProvider):
 
         return payload
 
-    def generate(
+    def _generate_via_httpx(
         self,
+        model_name: str,
         messages: list[ChatMessage],
-        tools: list[dict[str, Any]] | None = None,
-        temperature: float = 0.7,
+        tools: list[dict[str, Any]] | None,
+        temperature: float,
     ) -> BrainResponse:
-        if not self.is_available():
-            raise LLMProviderError("GEMINI_API_KEY is not configured.")
-
-        url = f"{GEMINI_API_BASE}/models/{self.model}:generateContent"
+        url = f"{GEMINI_API_BASE}/models/{model_name}:generateContent"
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": self._api_key,
@@ -112,15 +185,17 @@ class GeminiProvider(LLMProvider):
             with httpx.Client(timeout=self.timeout_seconds, transport=self._transport) as client:
                 response = client.post(url, headers=headers, json=payload)
         except httpx.HTTPError as exc:
-            raise LLMProviderError(f"Gemini request failed: {exc}") from exc
+            raise LLMProviderError(_sanitize_error(f"Gemini request failed: {exc}", self._api_key)) from exc
 
         if response.status_code >= 400:
-            # Never log headers or API keys; report status and brief body error only.
             try:
-                err_msg = response.json().get("error", {}).get("message", response.text[:200])
+                err_msg = response.json().get("error", {}).get("message", response.text[:240])
             except ValueError:
-                err_msg = response.text[:200]
-            raise LLMProviderError(f"Gemini API error ({response.status_code}): {err_msg}")
+                err_msg = response.text[:240]
+            err_msg = _sanitize_error(str(err_msg), self._api_key)
+            err = LLMProviderError(f"Gemini API error ({response.status_code}): {err_msg}")
+            setattr(err, "status_code", response.status_code)
+            raise err
 
         try:
             data = response.json()
@@ -136,6 +211,8 @@ class GeminiProvider(LLMProvider):
         tool_calls: list[ToolCall] = []
 
         for idx, part in enumerate(parts):
+            if part.get("thought"):
+                continue
             if "text" in part and part["text"]:
                 text_chunks.append(str(part["text"]))
             if "functionCall" in part:
@@ -144,11 +221,13 @@ class GeminiProvider(LLMProvider):
                 fn_args = fn_call.get("args") or {}
                 if not isinstance(fn_args, dict):
                     fn_args = {}
+                thought_sig = part.get("thoughtSignature")
                 tool_calls.append(
                     ToolCall(
-                        id=f"gemini_{idx}_{fn_name}",
+                        id=str(fn_call.get("id") or f"gemini_{idx}_{fn_name}"),
                         name=fn_name,
                         arguments=fn_args,
+                        thought_signature=str(thought_sig) if thought_sig else None,
                     )
                 )
 
@@ -156,5 +235,175 @@ class GeminiProvider(LLMProvider):
             text="\n".join(text_chunks).strip(),
             tool_calls=tool_calls,
             provider=self.name,
-            model=self.model,
+            model=model_name,
         )
+
+    def _generate_via_sdk(
+        self,
+        model_name: str,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None,
+        temperature: float,
+    ) -> BrainResponse:
+        import base64
+
+        from google.genai import errors as genai_errors
+        from google.genai import types
+
+        client = self._get_sdk_client()
+        system_parts: list[str] = []
+        contents: list[types.Content] = []
+
+        for msg in messages:
+            if msg.role == "system":
+                if msg.content:
+                    system_parts.append(msg.content)
+            elif msg.role == "user":
+                contents.append(types.Content(role="user", parts=[types.Part.from_text(text=msg.content)]))
+            elif msg.role == "assistant":
+                parts: list[types.Part] = []
+                if msg.content:
+                    parts.append(types.Part.from_text(text=msg.content))
+                for tc in msg.tool_calls:
+                    sig_bytes: bytes | None = None
+                    if tc.thought_signature:
+                        try:
+                            sig_bytes = base64.b64decode(tc.thought_signature)
+                        except Exception:  # noqa: BLE001
+                            sig_bytes = None
+                    parts.append(
+                        types.Part(
+                            function_call=types.FunctionCall(name=tc.name, args=tc.arguments),
+                            thought_signature=sig_bytes,
+                        )
+                    )
+                if parts:
+                    contents.append(types.Content(role="model", parts=parts))
+            elif msg.role == "tool":
+                fr_part = types.Part.from_function_response(
+                    name=msg.tool_name or "tool",
+                    response={"result": msg.content},
+                )
+                if contents and contents[-1].role == "user" and contents[-1].parts and all(
+                    p.function_response is not None for p in contents[-1].parts
+                ):
+                    contents[-1].parts.append(fr_part)
+                else:
+                    contents.append(types.Content(role="user", parts=[fr_part]))
+
+        tool_objs: list[types.Tool] | None = None
+        if tools:
+            decls = [
+                types.FunctionDeclaration(
+                    name=t["name"],
+                    description=t.get("description", ""),
+                    parameters_json_schema=t.get("parameters"),
+                )
+                for t in tools
+            ]
+            tool_objs = [types.Tool(function_declarations=decls)]
+
+        config = types.GenerateContentConfig(
+            system_instruction="\n\n".join(system_parts) if system_parts else None,
+            temperature=temperature,
+            tools=tool_objs,
+        )
+
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+        except genai_errors.APIError as exc:
+            err_msg = _sanitize_error(str(exc.message or exc), self._api_key)
+            status = getattr(exc, "code", None)
+            err = LLMProviderError(f"Gemini API error ({status}): {err_msg}")
+            setattr(err, "status_code", status)
+            raise err from exc
+        except Exception as exc:  # noqa: BLE001
+            raise LLMProviderError(_sanitize_error(f"Gemini SDK request failed: {exc}", self._api_key)) from exc
+
+        candidates = getattr(response, "candidates", None) or []
+        if not candidates or not getattr(candidates[0], "content", None):
+            raise LLMProviderError("Gemini API returned no response candidates.")
+
+        parts = candidates[0].content.parts or []
+        text_chunks: list[str] = []
+        tool_calls: list[ToolCall] = []
+
+        for idx, part in enumerate(parts):
+            if getattr(part, "thought", False):
+                continue
+            if getattr(part, "text", None):
+                text_chunks.append(str(part.text))
+            fc = getattr(part, "function_call", None)
+            if fc is not None:
+                sig = getattr(part, "thought_signature", None)
+                sig_b64 = base64.b64encode(sig).decode("ascii") if isinstance(sig, (bytes, bytearray)) else (str(sig) if sig else None)
+                tool_calls.append(
+                    ToolCall(
+                        id=str(getattr(fc, "id", None) or f"gemini_{idx}_{fc.name}"),
+                        name=str(fc.name),
+                        arguments=dict(fc.args or {}),
+                        thought_signature=sig_b64,
+                    )
+                )
+
+        return BrainResponse(
+            text="\n".join(text_chunks).strip(),
+            tool_calls=tool_calls,
+            provider=self.name,
+            model=model_name,
+        )
+
+    def generate(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.7,
+    ) -> BrainResponse:
+        if not self.is_available():
+            self.connected = False
+            self.last_error = "GEMINI_API_KEY is not configured."
+            raise LLMProviderError(self.last_error)
+
+        models_to_try = [self.model]
+        if self._transport is None:
+            for fallback in FALLBACK_GEMINI_MODELS:
+                if fallback not in models_to_try:
+                    models_to_try.append(fallback)
+
+        last_exc: LLMProviderError | None = None
+        for idx, candidate_model in enumerate(models_to_try):
+            try:
+                if self._transport is not None:
+                    res = self._generate_via_httpx(candidate_model, messages, tools, temperature)
+                else:
+                    res = self._generate_via_sdk(candidate_model, messages, tools, temperature)
+
+                if idx > 0 and candidate_model != self.model:
+                    prev_model = self.model
+                    self.model = candidate_model
+                    self.model_notice = (
+                        f"Configured model '{prev_model}' was unavailable; switched to '{candidate_model}'."
+                    )
+                    logger.warning(self.model_notice)
+
+                self.connected = True
+                self.last_error = None
+                return res
+            except LLMProviderError as exc:
+                last_exc = exc
+                status_code = getattr(exc, "status_code", None)
+                if _is_model_unavailable_error(status_code, str(exc)) and idx + 1 < len(models_to_try):
+                    logger.warning("Gemini model '%s' unavailable (%s); trying fallback.", candidate_model, exc)
+                    continue
+                self.connected = False
+                self.last_error = str(exc)
+                raise
+
+        self.connected = False
+        self.last_error = str(last_exc) if last_exc else "Gemini request failed."
+        assert last_exc is not None
+        raise last_exc

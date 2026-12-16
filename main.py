@@ -48,6 +48,17 @@ def _build_runtime_engine() -> tuple[FridayEngine, Any, Any]:
     return engine, vision, hal
 
 
+def _print_brain_banner(engine: FridayEngine) -> None:
+    ok, err = engine.verify_brain()
+    status = engine.brain_status()
+    if ok:
+        print(f"AI Brain: {status['provider']} ({status['model']}) — connected")
+    elif status.get("configured"):
+        print(f"AI Brain warning: {err} (falling back to offline rules)")
+    else:
+        print("AI Brain: offline rules mode (no API key or local Ollama detected)")
+
+
 def run_cli(engine: FridayEngine | None = None) -> None:
     """Run the interactive terminal conversation loop (with optional /listen & /voice)."""
     if engine is not None:
@@ -55,6 +66,7 @@ def run_cli(engine: FridayEngine | None = None) -> None:
         active_engine.set_confirmation_callback(cli_confirmation_prompt)
     else:
         active_engine, _, _ = _build_runtime_engine()
+        _print_brain_banner(active_engine)
 
     voice = None
     speak_enabled = False
@@ -128,6 +140,7 @@ def run_voice(mode_name: str = "push_to_talk") -> None:
     from friday.audio import VoiceConfig, VoiceMode, VoiceSubsystem
 
     engine, vision, _hal = _build_runtime_engine()
+    _print_brain_banner(engine)
     exit_event = threading.Event()
 
     def _on_transcript(transcript: str, response) -> None:
@@ -209,6 +222,7 @@ def run_web(host: str = "127.0.0.1", port: int = 5000) -> None:
     vision = VisionSubsystem()
     hal = HardwareAbstractionLayer()
     engine = FridayEngine(vision=vision, hal=hal)
+    _print_brain_banner(engine)
     voice = VoiceSubsystem(engine=engine)
     if hasattr(voice.stt, "warmup"):
         threading.Thread(target=voice.stt.warmup, daemon=True).start()

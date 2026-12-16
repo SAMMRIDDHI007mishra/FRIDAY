@@ -16,6 +16,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
+    thought_signature: str | None = None
 
 
 @dataclass(frozen=True)
@@ -64,3 +65,14 @@ class LLMProvider(ABC):
         temperature: float = 0.7,
     ) -> BrainResponse:
         """Generate a response (and optional tool calls) from conversation messages."""
+
+    def status_info(self) -> dict[str, Any]:
+        """Return safe diagnostic status for this provider (never includes secrets)."""
+        return {
+            "provider": self.name,
+            "configured": self.is_available(),
+            "connected": self.is_available(),
+            "model": str(getattr(self, "model", "")),
+            "last_error": getattr(self, "last_error", None),
+            "notice": getattr(self, "model_notice", None),
+        }

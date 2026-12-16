@@ -235,3 +235,51 @@ def test_gemini_groups_consecutive_tool_responses_into_one_turn() -> None:
     contents = captured["body"]["contents"]
     assert contents[-1]["role"] == "user"
     assert len(contents[-1]["parts"]) == 2
+
+
+def test_engine_routes_greetings_and_help_through_llm_and_surfaces_errors(tmp_path: Path) -> None:
+    mock_provider = RecordingMockProvider(reply="At your service, Samriddhi.")
+    engine = FridayEngine(
+        config={"assistant_name": "FRIDAY", "user_name": "Samriddhi", "personality": "friday"},
+        config_path=tmp_path / "config.json",
+        memory_path=tmp_path / "memory.json",
+        provider=mock_provider,
+    )
+
+    r1 = engine.process_command("Hello FRIDAY.")
+    r2 = engine.process_command("What can you do?")
+    r3 = engine.process_command("Are you alone?")
+
+    assert r1.provider == "mock"
+    assert r2.provider == "mock"
+    assert r3.provider == "mock"
+    assert len(mock_provider.recorded_calls) == 3
+    assert engine.brain_status()["fallback_active"] is False
+
+    failing = RecordingMockProvider(fail=True)
+    err_engine = FridayEngine(
+        config={"assistant_name": "FRIDAY", "user_name": "Samriddhi", "personality": "friday"},
+        config_path=tmp_path / "config2.json",
+        memory_path=tmp_path / "memory2.json",
+        provider=failing,
+    )
+    err_res = err_engine.process_command("Are you alone?")
+    assert err_res.provider == "rules"
+    assert err_res.error is not None
+    assert "Simulated network failure" in err_res.text
+    assert err_engine.brain_status()["fallback_active"] is True
+
+
+def test_gemini_provider_never_exposes_api_key_in_errors() -> None:
+    secret = "AIzaSySecretKeyNeverLeak12345"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error": {"message": f"Invalid key {secret}"}})
+
+    provider = GeminiProvider(api_key=secret, transport=httpx.MockTransport(handler))
+    with pytest.raises(LLMProviderError) as exc_info:
+        provider.generate([ChatMessage(role="user", content="hi")])
+
+    assert secret not in str(exc_info.value)
+    assert secret not in (provider.last_error or "")
+    assert "[REDACTED]" in (provider.last_error or "")

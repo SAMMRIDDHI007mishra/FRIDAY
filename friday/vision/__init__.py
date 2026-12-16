@@ -1,7 +1,8 @@
-"""Computer vision subsystem ("Eyes of FRIDAY")."""
+"""Local, privacy-first Computer Vision subsystem ("Eyes of FRIDAY")."""
 
 from friday.vision.gestures import (
     DEFAULT_GESTURE_MAPPINGS,
+    PROHIBITED_GESTURE_ACTIONS,
     GestureActionMapper,
     WaveDetector,
     classify_hand_landmarks,
@@ -21,7 +22,7 @@ from friday.vision.models import (
     Landmark3D,
     VisionFrameResult,
 )
-from friday.vision.subsystem import VisionSubsystem
+from friday.vision.subsystem import VisionSubsystem, list_available_cameras
 
 __all__ = [
     "BoundingBox",
@@ -33,6 +34,7 @@ __all__ = [
     "HandObservation",
     "HeadOrientation",
     "Landmark3D",
+    "PROHIBITED_GESTURE_ACTIONS",
     "VisionFrameResult",
     "VisionSubsystem",
     "WaveDetector",
@@ -40,4 +42,5 @@ __all__ = [
     "classify_visible_expression_cue",
     "estimate_gaze_from_orientation",
     "estimate_head_orientation",
+    "list_available_cameras",
 ]

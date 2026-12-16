@@ -16,6 +16,7 @@ from friday.brain import (
     LLMProvider,
     LLMProviderError,
     OllamaProvider,
+    ToolCall,
     build_system_prompt,
 )
 from memory import remember
@@ -202,3 +203,35 @@ def test_engine_falls_back_to_rules_when_llm_fails(tmp_path: Path) -> None:
     res_unknown = engine.process_command("tell me something complex")
     assert res_unknown.intent == "unknown"
     assert res_unknown.provider == "rules"
+
+
+def test_gemini_groups_consecutive_tool_responses_into_one_turn() -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "Done."}]}}]},
+        )
+
+    provider = GeminiProvider(api_key="test-key", transport=httpx.MockTransport(handler))
+    provider.generate(
+        [
+            ChatMessage(role="user", content="check time and date"),
+            ChatMessage(
+                role="assistant",
+                content="",
+                tool_calls=(
+                    ToolCall(id="1", name="get_current_time", arguments={}),
+                    ToolCall(id="2", name="get_current_date", arguments={}),
+                ),
+            ),
+            ChatMessage(role="tool", tool_name="get_current_time", tool_call_id="1", content="10:00 AM"),
+            ChatMessage(role="tool", tool_name="get_current_date", tool_call_id="2", content="16 Dec 2026"),
+        ]
+    )
+
+    contents = captured["body"]["contents"]
+    assert contents[-1]["role"] == "user"
+    assert len(contents[-1]["parts"]) == 2

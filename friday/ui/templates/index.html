@@ -12,6 +12,7 @@
       <span class="pulse-dot" id="brain-dot"></span>
       <h1>{{ assistant_name }} WORKSTATION</h1>
       <span class="badge" id="brain-badge">Brain: checking...</span>
+      <span class="badge" id="voice-state-badge">Voice: IDLE</span>
     </div>
     <div class="header-meta">
       <span class="badge">User: {{ user_name }}</span>
@@ -19,6 +20,8 @@
       <button class="btn btn-danger" id="estop-btn" type="button">EMERGENCY STOP</button>
     </div>
   </header>
+
+  <div class="confirm-banner" id="confirm-banner" hidden></div>
 
   <main class="grid">
     <!-- Main Interaction -->
@@ -29,9 +32,78 @@
       </div>
       <div class="chat-log" id="chat-log"></div>
       <form class="chat-form" id="chat-form">
-        <input id="chat-input" type="text" placeholder="Ask {{ assistant_name }} (e.g. 'check battery', 'calculate sqrt(144)', 'help')..." autocomplete="off" />
+        <button class="btn btn-ptt" id="ptt-btn" type="button" title="Click to start/stop Push-to-Talk recording">Talk (Mic)</button>
+        <input id="chat-input" type="text" placeholder="Ask {{ assistant_name }} or click Talk (Mic)..." autocomplete="off" />
         <button class="btn btn-primary" type="submit">Send</button>
       </form>
+    </section>
+
+    <!-- Voice Controls -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Voice &amp; Audio Pipeline</h2>
+        <button class="btn btn-muted" id="voice-interrupt-btn" type="button">Stop Speech</button>
+      </div>
+      <div class="controls-row">
+        <label class="field-label">Mode
+          <select id="voice-mode-select">
+            <option value="off">Off</option>
+            <option value="push_to_talk">Push-to-Talk</option>
+            <option value="wake_word">Wake Word ("{{ assistant_name|lower }}")</option>
+            <option value="continuous">Continuous</option>
+          </select>
+        </label>
+        <label class="toggle-label">
+          <input type="checkbox" id="speak-replies-toggle" checked />
+          Speak Replies
+        </label>
+      </div>
+      <div class="controls-row">
+        <label class="field-label">Mic
+          <select id="mic-device-select"></select>
+        </label>
+        <label class="field-label">Speaker
+          <select id="spk-device-select"></select>
+        </label>
+      </div>
+      <div class="controls-row">
+        <label class="field-label">Voice
+          <select id="voice-id-select"></select>
+        </label>
+      </div>
+      <div class="sliders-row">
+        <label class="field-label">Speed <span id="rate-val">185</span>
+          <input type="range" id="voice-rate" min="110" max="280" value="185" />
+        </label>
+        <label class="field-label">Volume <span id="vol-val">95%</span>
+          <input type="range" id="voice-vol" min="0" max="100" value="95" />
+        </label>
+        <label class="field-label">Mic Threshold <span id="sens-val">0.015</span>
+          <input type="range" id="voice-sens" min="0.004" max="0.08" step="0.002" value="0.015" />
+        </label>
+      </div>
+      <div class="level-meter-wrap" title="Live Microphone Input Level">
+        <div class="level-meter-fill" id="mic-level-bar"></div>
+      </div>
+      <pre class="mono-box" id="voice-box">Checking audio devices...</pre>
+    </section>
+
+    <!-- Visual Perception -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Visual Perception</h2>
+        <span class="badge" id="camera-indicator">CAMERA OFF</span>
+      </div>
+      <div class="controls-row">
+        <select id="camera-select" title="Webcam device"></select>
+        <button class="btn btn-primary" id="cam-start-btn" type="button">Enable Camera</button>
+        <button class="btn btn-muted" id="cam-stop-btn" type="button">Stop Camera</button>
+        <button class="btn btn-muted" id="cam-describe-btn" type="button">Analyze Frame</button>
+      </div>
+      <div class="vision-frame-wrap">
+        <img id="vision-preview" alt="Local webcam preview (disabled)" hidden />
+        <p class="subtle" id="vision-notes">Camera is off by default for privacy.</p>
+      </div>
     </section>
 
     <!-- System Diagnostics & Proactive -->
@@ -47,30 +119,24 @@
       <div class="alerts-box" id="alerts-box"></div>
     </section>
 
-    <!-- Visual Perception -->
+    <!-- Physical Hardware HAL -->
     <section class="panel">
       <div class="panel-header">
-        <h2>Visual Perception</h2>
-        <span class="badge" id="camera-indicator">CAMERA OFF</span>
+        <h2>Hardware HAL (Arduino / ESP32)</h2>
+        <button class="btn btn-muted" id="estop-clear-btn" type="button">Clear ESTOP</button>
       </div>
       <div class="controls-row">
-        <button class="btn btn-primary" id="cam-start-btn" type="button">Enable Camera</button>
-        <button class="btn btn-muted" id="cam-stop-btn" type="button">Stop Camera</button>
+        <select id="serial-port-select"></select>
+        <input id="hw-device-id" type="text" value="desk_node" placeholder="Device ID" />
+        <button class="btn btn-primary" id="hw-connect-btn" type="button">Connect</button>
       </div>
-      <div class="vision-frame-wrap">
-        <img id="vision-preview" alt="Local webcam preview (disabled)" hidden />
-        <p class="subtle" id="vision-notes">Camera is off by default for privacy.</p>
+      <div class="controls-row" id="hw-cmd-row">
+        <button class="btn btn-muted" id="hw-ping-btn" type="button">Ping Device</button>
+        <button class="btn btn-muted" id="hw-temp-btn" type="button">Read Temp</button>
+        <button class="btn btn-muted" id="hw-led-on-btn" type="button">LED ON</button>
+        <button class="btn btn-muted" id="hw-led-off-btn" type="button">LED OFF</button>
       </div>
-    </section>
-
-    <!-- Voice & Hardware -->
-    <section class="panel">
-      <div class="panel-header">
-        <h2>Voice &amp; Hardware HAL</h2>
-        <button class="btn btn-muted" id="voice-interrupt-btn" type="button">Stop Speech</button>
-      </div>
-      <div class="mono-box" id="voice-box">Checking audio devices...</div>
-      <div class="mono-box" id="hardware-box">Checking serial ports &amp; HAL...</div>
+      <pre class="mono-box" id="hardware-box">Checking serial ports &amp; HAL...</pre>
     </section>
 
     <!-- Memory Panel -->
@@ -81,6 +147,20 @@
       <form class="controls-row" id="memory-search-form">
         <input id="memory-query" type="text" placeholder="Search memories..." />
         <button class="btn btn-muted" type="submit">Search</button>
+      </form>
+      <form class="controls-row" id="memory-add-form">
+        <input id="mem-key" type="text" placeholder="Key (e.g. current project)" required />
+        <input id="mem-value" type="text" placeholder="Value" required />
+        <select id="mem-category">
+          <option value="general">general</option>
+          <option value="preferences">preferences</option>
+          <option value="personal">personal</option>
+          <option value="projects">projects</option>
+          <option value="goals">goals</option>
+          <option value="tasks">tasks</option>
+          <option value="decisions">decisions</option>
+        </select>
+        <button class="btn btn-primary" type="submit">Save</button>
       </form>
       <div class="list-box" id="memory-list"></div>
     </section>

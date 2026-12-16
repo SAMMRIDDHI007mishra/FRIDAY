@@ -219,3 +219,32 @@ def test_agent_loop_halts_repeated_identical_tool_calls(tmp_path: Path) -> None:
 
     assert result.terminated_early is True
     assert len(result.tools_used) == 1
+
+
+def test_running_processes_write_file_and_ssrf_guards(tmp_path: Path) -> None:
+    from friday.tools.os_tools import fetch_webpage_summary, get_running_processes
+
+    proc_res = get_running_processes(limit=5)
+    assert proc_res.success is True
+    assert proc_res.data["total_count"] > 0
+
+    # SSRF guard must block localhost and non-HTTPS URLs
+    assert fetch_webpage_summary("http://example.com").success is False
+    assert fetch_webpage_summary("https://127.0.0.1/secret").success is False
+
+    # Write & create directory inside allowed root with confirmation
+    registry = build_default_registry(
+        memory_path=tmp_path / "mem.json",
+        allowed_roots=(tmp_path,),
+        confirmation_callback=lambda _t, _a: True,
+    )
+    mk = registry.execute("create_directory", {"directory": "notes"})
+    assert mk.success is True
+    wr = registry.execute("write_text_file", {"file_path": "notes/todo.txt", "content": "test"})
+    assert wr.success is True
+    assert (tmp_path / "notes" / "todo.txt").read_text(encoding="utf-8") == "test"
+
+    # Write to .env must still be blocked even with confirmation
+    env_wr = registry.execute("write_text_file", {"file_path": ".env", "content": "bad"})
+    assert env_wr.success is False
+

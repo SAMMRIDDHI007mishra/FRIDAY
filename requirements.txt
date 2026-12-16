@@ -7,15 +7,19 @@ pytest>=8.0.0
 psutil>=6.0.0
 pypdf>=5.0.0
 
-# Real-time voice subsystem
+# Real-time voice subsystem (Windows App-Control compatible)
 numpy>=2.0.0
+scipy>=1.14.0
 sounddevice>=0.5.0
+onnxruntime>=1.20.0
+onnx-asr>=0.13.0
+edge-tts>=7.0.0
+imageio-ffmpeg>=0.6.0
 pyttsx3>=2.90
-faster-whisper>=1.1.0
+pywin32>=306; sys_platform == "win32"
 
-# Local computer vision subsystem
+# Local computer vision subsystem (OpenCV DNN + ONNX models)
 opencv-contrib-python>=4.10.0
-mediapipe>=0.10.20
 
 # Physical world HAL (Arduino / ESP32)
 pyserial>=3.5

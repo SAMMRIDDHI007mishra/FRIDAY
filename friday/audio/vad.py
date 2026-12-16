@@ -8,12 +8,13 @@ import numpy as np
 
 
 class EnergyVAD:
-    """Real-time RMS energy Voice Activity Detector for float32/int16 PCM chunks."""
+    """Real-time RMS energy Voice Activity Detector with optional adaptive noise floor."""
 
     def __init__(self, energy_threshold: float = 0.015) -> None:
         if energy_threshold <= 0:
             raise ValueError("energy_threshold must be positive.")
-        self.energy_threshold = energy_threshold
+        self.energy_threshold = float(energy_threshold)
+        self.noise_floor: float = 0.0
 
     @staticmethod
     def compute_rms(samples: np.ndarray) -> float:
@@ -25,9 +26,18 @@ class EnergyVAD:
             arr = arr / 32768.0
         return float(np.sqrt(np.mean(np.square(arr))))
 
-    def is_speech(self, samples: np.ndarray) -> bool:
+    def calibrate_noise_floor(self, ambient_samples: np.ndarray, multiplier: float = 2.5) -> float:
+        """Estimate ambient noise floor and adjust threshold safely upward if room is noisy."""
+        rms = self.compute_rms(ambient_samples)
+        self.noise_floor = rms
+        adaptive = max(self.energy_threshold, min(rms * multiplier, 0.12))
+        self.energy_threshold = adaptive
+        return self.energy_threshold
+
+    def is_speech(self, samples: np.ndarray, threshold_override: float | None = None) -> bool:
         """Return True if the audio chunk exceeds the speech energy threshold."""
-        return self.compute_rms(samples) >= self.energy_threshold
+        threshold = self.energy_threshold if threshold_override is None else threshold_override
+        return self.compute_rms(samples) >= threshold
 
 
 def detect_wake_word(transcript: str, wake_word: str = "friday") -> tuple[bool, str]:
@@ -37,7 +47,10 @@ def detect_wake_word(transcript: str, wake_word: str = "friday") -> tuple[bool, 
         return False, ""
 
     escaped = re.escape(wake_word.strip())
-    pattern = re.compile(rf"^(?:hey\s+|ok\s+|hi\s+)?{escaped}[\s,!.:;?-]*(.*)$", re.IGNORECASE)
+    pattern = re.compile(
+        rf"^(?:(?:hey|ok|okay|hi)[\s,]+)?{escaped}[\s,!.:;?-]*(.*)$",
+        re.IGNORECASE,
+    )
     match = pattern.match(text)
     if match:
         return True, match.group(1).strip()

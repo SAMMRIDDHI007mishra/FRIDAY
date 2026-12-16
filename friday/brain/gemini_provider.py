@@ -68,19 +68,18 @@ class GeminiProvider(LLMProvider):
                 if parts:
                     contents.append({"role": "model", "parts": parts})
             elif msg.role == "tool":
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [
-                            {
-                                "functionResponse": {
-                                    "name": msg.tool_name or "tool",
-                                    "response": {"result": msg.content},
-                                }
-                            }
-                        ],
+                part = {
+                    "functionResponse": {
+                        "name": msg.tool_name or "tool",
+                        "response": {"result": msg.content},
                     }
-                )
+                }
+                if contents and contents[-1]["role"] == "user" and all(
+                    "functionResponse" in p for p in contents[-1]["parts"]
+                ):
+                    contents[-1]["parts"].append(part)
+                else:
+                    contents.append({"role": "user", "parts": [part]})
 
         payload: dict[str, Any] = {
             "contents": contents,

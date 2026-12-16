@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from commands.date_commands import get_date
 from commands.greetings import get_greeting
@@ -21,6 +21,10 @@ from friday.models import EngineResponse
 from friday.tools.builtin import build_default_registry
 from friday.tools.registry import ConfirmationCallback, ToolRegistry
 from memory import MEMORY_FILE
+
+if TYPE_CHECKING:
+    from friday.hardware.hal import HardwareAbstractionLayer
+    from friday.vision.subsystem import VisionSubsystem
 
 logger = logging.getLogger(__name__)
 
@@ -41,10 +45,11 @@ class FridayEngine:
         registry: ToolRegistry | None = None,
         memory_store: MemoryStore | None = None,
         max_agent_steps: int = 5,
+        vision: VisionSubsystem | None = None,
+        hal: HardwareAbstractionLayer | None = None,
     ) -> None:
         self.config_path = config_path
         self.memory_path = memory_path
-        self.allowed_roots = allowed_roots or (Path.cwd(),)
 
         if config is not None:
             self.config = config
@@ -53,9 +58,17 @@ class FridayEngine:
             if not config_path.exists():
                 save_config(self.config, config_path)
 
+        if allowed_roots is not None:
+            self.allowed_roots = allowed_roots
+        else:
+            extra_paths = [Path(p) for p in self.config.get("allowed_paths", []) if str(p).strip()]
+            self.allowed_roots = (Path.cwd(), *extra_paths)
+
         self.assistant_name: str = str(self.config.get("assistant_name", "FRIDAY"))
         self.user_name: str = str(self.config.get("user_name", "Samriddhi"))
         self.personality: str = str(self.config.get("personality", "friendly"))
+        self.vision = vision
+        self.hal = hal
 
         if memory_store is not None:
             self.memory_store = memory_store
@@ -80,6 +93,8 @@ class FridayEngine:
             memory_store=self.memory_store,
             allowed_roots=self.allowed_roots,
             confirmation_callback=confirmation_callback,
+            vision=self.vision,
+            hal=self.hal,
         )
         self.max_agent_steps = max_agent_steps
         self.context = ConversationContext(max_messages=context_max_messages)
@@ -99,16 +114,21 @@ class FridayEngine:
         return get_greeting(self.assistant_name)
 
     def _strip_assistant_prefix(self, text: str) -> str:
-        """Remove a leading '<assistant_name> ' prefix case-insensitively."""
-        prefix = f"{self.assistant_name.lower()} "
-        if text.lower().startswith(prefix):
-            return text[len(prefix) :]
-        return text
+        """Remove a leading '<assistant_name> ' (or 'hey/ok/hi <assistant_name> ') prefix case-insensitively."""
+        name = re.escape(self.assistant_name)
+        return re.sub(
+            rf"^(?:(?:hey|ok|okay|hi)[\s,]+)?{name}[\s,.:;!?-]+",
+            "",
+            text.strip(),
+            count=1,
+            flags=re.IGNORECASE,
+        )
 
     def clean_command(self, command: str) -> str:
         """Normalize user input for deterministic intent matching."""
         cleaned = command.lower().strip()
-        cleaned = cleaned.replace("?", "").replace("!", "").replace(".", "")
+        cleaned = re.sub(r"[?!.,;]+", " ", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
         cleaned = self._strip_assistant_prefix(cleaned).strip()
         return cleaned
 
@@ -126,18 +146,43 @@ class FridayEngine:
             return "identity"
         if cleaned in ["what is my name", "do you know my name"]:
             return "user_name"
-        if cleaned in ["time", "what time is it", "tell me the time"]:
+        if cleaned in ["time", "what time is it", "tell me the time", "what is the time"]:
             return "time"
         if cleaned in [
             "date",
             "what is the date",
             "what's the date",
+            "whats the date",
             "tell me the date",
             "what day is it",
         ]:
             return "date"
-        if cleaned in ["system status", "battery", "check battery", "check my battery"]:
+        if cleaned in [
+            "system status",
+            "battery",
+            "check battery",
+            "check my battery",
+            "check laptop battery",
+            "check my laptop battery",
+        ]:
             return "system_status"
+        if cleaned in [
+            "what is running on my computer",
+            "what is running",
+            "running processes",
+            "list running processes",
+            "running apps",
+        ]:
+            return "running_processes"
+        if cleaned in [
+            "what do you see",
+            "describe camera",
+            "describe what you see",
+            "look at the camera",
+        ]:
+            return "vision_describe"
+        if cleaned.startswith("open ") and len(cleaned.split()) == 2:
+            return "open_app"
         if cleaned.startswith("calculate "):
             return "calculate"
         if cleaned in ["what can you do", "help", "commands"]:
@@ -271,6 +316,44 @@ class FridayEngine:
                 tools_used=("get_system_status",),
             )
 
+        if intent == "running_processes":
+            res = self.registry.execute("get_running_processes")
+            reply = res.output if res.success else (res.error or "Could not list running processes.")
+            self._record_rule_turn(command, reply)
+            return EngineResponse(
+                text=reply,
+                intent=intent,
+                tools_used=("get_running_processes",),
+            )
+
+        if intent == "vision_describe":
+            res = self.registry.execute("describe_camera_view")
+            reply = res.output if res.success else (res.error or "Camera inspection unavailable.")
+            self._record_rule_turn(command, reply)
+            return EngineResponse(
+                text=reply,
+                intent=intent,
+                tools_used=("describe_camera_view",),
+            )
+
+        if intent == "open_app":
+            app_name = self.clean_command(command)[len("open ") :].strip()
+            if self.registry.get("open_approved_app") is not None:
+                res = self.registry.execute("open_approved_app", {"app_name": app_name})
+                if res.success:
+                    self._record_rule_turn(command, res.output)
+                    return EngineResponse(text=res.output, intent=intent, tools_used=("open_approved_app",))
+                if res.data.get("cancelled") or res.data.get("requires_confirmation"):
+                    return EngineResponse(text=res.error or res.output, intent=intent, tools_used=("open_approved_app",))
+            # If not a simple app name (e.g. "open project"), let LLM handle it if available.
+            agent_response = self._respond_with_agent(command, intent_label="llm")
+            if agent_response is not None:
+                return agent_response
+            return EngineResponse(
+                text=f"Could not open '{app_name}'. Try an allowlisted app like notepad, calculator, or vscode.",
+                intent=intent,
+            )
+
         if intent == "calculate":
             raw_expr = self._strip_assistant_prefix(command.strip()).strip()
             expr = raw_expr[len("calculate ") :].strip()
@@ -289,12 +372,14 @@ class FridayEngine:
                 [
                     f"{self.assistant_name} can currently:",
                     f"(Brain mode: {mode} | Registered tools: {len(self.registry.list_tools())})",
-                    "- Greet you and hold natural conversations (when an LLM provider is active)",
+                    "- Voice input & natural spoken replies (run 'python main.py --voice' or use the Workstation UI)",
+                    "- Greet you and hold multi-turn conversations (when an LLM provider is active)",
                     "- Tell you the time and date",
-                    "- Check system status and battery ('system status' / 'check battery')",
+                    "- Check system status, battery, and running processes ('check battery', 'what is running')",
                     "- Calculate math expressions safely ('calculate (12 * 4) + sqrt(16)')",
-                    "- Search/read permitted files & PDFs via the agent loop",
-                    "- Remember, recall, and forget facts (e.g., 'remember favorite color is blue')",
+                    "- Search/read/write permitted files & PDFs and open approved apps with confirmation",
+                    "- Inspect webcam faces, gestures, and objects when camera is enabled ('what do you see')",
+                    "- Remember, recall, and forget structured facts (plus relevance search)",
                     "- Shut down when asked",
                 ]
             )
@@ -303,6 +388,9 @@ class FridayEngine:
         if intent == "remember":
             pair = self._extract_remember_pair(command)
             if pair is None:
+                agent_response = self._respond_with_agent(command, intent_label="llm")
+                if agent_response is not None:
+                    return agent_response
                 return EngineResponse(
                     text="Please tell me what you want me to remember (e.g., 'remember favorite color is blue').",
                     intent=intent,
@@ -321,6 +409,11 @@ class FridayEngine:
             rec = self.memory_store.get(key)
             if rec is not None:
                 reply = f"{key} is {rec.value}."
+                self._record_rule_turn(command, reply)
+                return EngineResponse(text=reply, intent=intent)
+            matches = self.memory_store.search(key, limit=5)
+            if matches:
+                reply = "\n".join(f"- [{m.category}] {m.key}: {m.value}" for m in matches)
                 self._record_rule_turn(command, reply)
                 return EngineResponse(text=reply, intent=intent)
             return EngineResponse(text="I don't remember that yet.", intent=intent)

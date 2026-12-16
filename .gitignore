@@ -8,3 +8,4 @@ memory.json.corrupt
 friday_memory.db
 *.db
 config.json
+models/

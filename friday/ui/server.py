@@ -2,18 +2,103 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
+import logging
+import threading
+import uuid
+from collections import deque
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from flask import Flask, Response, jsonify, render_template, request
 
 from friday.agents import AgentOrchestrator
-from friday.audio import VoiceSubsystem, list_input_devices, list_output_devices
+from friday.audio import VoiceMode, VoiceSubsystem, list_input_devices, list_output_devices
 from friday.engine import FridayEngine
-from friday.hardware import HardwareAbstractionLayer, list_serial_ports
+from friday.hardware import (
+    HardwareAbstractionLayer,
+    HardwareCommandType,
+    HardwareDevice,
+    SerialTransport,
+    list_serial_ports,
+)
+from friday.models import EngineResponse
 from friday.proactive import ProactiveMonitor
 from friday.tools.os_tools import get_system_status
-from friday.vision import VisionSubsystem
+from friday.vision import VisionSubsystem, list_available_cameras
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class PendingConfirmation:
+    """Thread-safe confirmation request awaiting user decision in the Workstation UI."""
+
+    req_id: str
+    source: str
+    name: str
+    description: str
+    arguments: dict[str, Any]
+    created_at: str
+    event: threading.Event = field(default_factory=threading.Event, repr=False)
+    approved: bool = False
+
+
+class ConfirmationManager:
+    """Coordinates interactive tool/hardware permission prompts between worker threads and UI."""
+
+    def __init__(self, timeout_seconds: float = 45.0) -> None:
+        self.timeout_seconds = timeout_seconds
+        self._lock = threading.Lock()
+        self._pending: dict[str, PendingConfirmation] = {}
+
+    def request_approval(
+        self,
+        source: str,
+        name: str,
+        description: str,
+        arguments: dict[str, Any],
+    ) -> bool:
+        req_id = uuid.uuid4().hex[:10]
+        item = PendingConfirmation(
+            req_id=req_id,
+            source=source,
+            name=name,
+            description=description,
+            arguments=dict(arguments),
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        with self._lock:
+            self._pending[req_id] = item
+
+        completed = item.event.wait(timeout=self.timeout_seconds)
+        with self._lock:
+            self._pending.pop(req_id, None)
+        return bool(completed and item.approved)
+
+    def resolve(self, req_id: str, approved: bool) -> bool:
+        with self._lock:
+            item = self._pending.get(req_id)
+            if item is None:
+                return False
+            item.approved = bool(approved)
+            item.event.set()
+            return True
+
+    def list_pending(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    "req_id": p.req_id,
+                    "source": p.source,
+                    "name": p.name,
+                    "description": p.description,
+                    "arguments": p.arguments,
+                    "created_at": p.created_at,
+                }
+                for p in self._pending.values()
+            ]
 
 
 def create_workstation_app(
@@ -31,10 +116,75 @@ def create_workstation_app(
         static_folder=str(ui_root / "static"),
     )
 
-    active_engine = engine or FridayEngine()
     active_vision = vision or VisionSubsystem()
     active_hal = hal or HardwareAbstractionLayer()
-    active_voice = voice or VoiceSubsystem(engine=active_engine)
+    active_engine = engine or FridayEngine(vision=active_vision, hal=active_hal)
+    confirmations = ConfirmationManager()
+
+    # Attach UI confirmation gate unless caller provided a custom callback already.
+    if active_engine.registry._confirmation_callback is None:  # noqa: SLF001
+        active_engine.set_confirmation_callback(
+            lambda tool, args: confirmations.request_approval(
+                source="tool",
+                name=tool.name,
+                description=tool.description,
+                arguments=args,
+            )
+        )
+    if active_hal._confirmation_callback is None:  # noqa: SLF001
+        active_hal.set_confirmation_callback(
+            lambda dev, cmd, params: confirmations.request_approval(
+                source="hardware",
+                name=f"{dev.device_id}:{cmd.value}",
+                description=f"Physical command {cmd.value} on {dev.platform} ({dev.endpoint})",
+                arguments=params,
+            )
+        )
+
+    events_lock = threading.Lock()
+    events_log: deque[dict[str, Any]] = deque(maxlen=120)
+    seq_counter = {"value": 0}
+
+    def _emit_event(
+        role: str,
+        text: str,
+        *,
+        intent: str = "",
+        provider: str = "",
+        tools_used: tuple[str, ...] = (),
+        source: str = "voice",
+    ) -> None:
+        with events_lock:
+            seq_counter["value"] += 1
+            events_log.append(
+                {
+                    "seq": seq_counter["value"],
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "role": role,
+                    "text": text,
+                    "intent": intent,
+                    "provider": provider,
+                    "tools_used": list(tools_used),
+                    "source": source,
+                }
+            )
+
+    def _on_voice_transcript(transcript: str, response: EngineResponse | None) -> None:
+        _emit_event("user", transcript, source="voice")
+        if response is not None:
+            _emit_event(
+                "assistant",
+                response.text,
+                intent=response.intent,
+                provider=response.provider,
+                tools_used=response.tools_used,
+                source="voice",
+            )
+
+    active_voice = voice or VoiceSubsystem(engine=active_engine, on_transcript=_on_voice_transcript)
+    if active_voice.on_transcript is None:
+        active_voice.on_transcript = _on_voice_transcript
+
     active_proactive = proactive or ProactiveMonitor(
         store=active_engine.memory_store,
         registry=active_engine.registry,
@@ -64,7 +214,11 @@ def create_workstation_app(
         message = str(payload.get("message", "")).strip()
         if not message:
             return jsonify({"error": "Message cannot be empty."}), 400
+        speak = payload.get("speak")
+        active_voice.interrupt_speech()
         res = active_engine.process_command(message)
+        if speak is True or (speak is None and active_voice.config.speak_replies):
+            active_voice.speak_reply(res.text, blocking=False)
         return jsonify(
             {
                 "text": res.text,
@@ -74,6 +228,34 @@ def create_workstation_app(
                 "should_exit": res.should_exit,
             }
         )
+
+    @app.get("/api/events")
+    def api_events():
+        since = request.args.get("since", default=0, type=int)
+        with events_lock:
+            new_events = [e for e in events_log if e["seq"] > since]
+            latest_seq = seq_counter["value"]
+        return jsonify(
+            {
+                "latest_seq": latest_seq,
+                "events": new_events,
+                "voice": active_voice.status(),
+                "confirmations": confirmations.list_pending(),
+            }
+        )
+
+    @app.get("/api/confirmations")
+    def api_confirmations_list():
+        return jsonify({"pending": confirmations.list_pending()})
+
+    @app.post("/api/confirmations/<req_id>")
+    def api_confirmations_resolve(req_id: str):
+        payload = request.get_json(silent=True) or {}
+        approved = bool(payload.get("approved", False))
+        ok = confirmations.resolve(req_id, approved=approved)
+        if not ok:
+            return jsonify({"error": "Confirmation request expired or not found."}), 404
+        return jsonify({"req_id": req_id, "approved": approved})
 
     @app.get("/api/diagnostics")
     def api_diagnostics():
@@ -110,10 +292,11 @@ def create_workstation_app(
     @app.get("/api/memory")
     def api_memory_list():
         query = request.args.get("q", "").strip()
+        category = request.args.get("category", "").strip() or None
         records = (
             active_engine.memory_store.search(query, limit=30)
             if query
-            else active_engine.memory_store.list_all(limit=30)
+            else active_engine.memory_store.list_all(category=category, limit=30)
         )
         return jsonify(
             {
@@ -155,6 +338,66 @@ def create_workstation_app(
             }
         )
 
+    @app.post("/api/voice/mode")
+    def api_voice_mode():
+        payload = request.get_json(silent=True) or {}
+        raw_mode = str(payload.get("mode", "off")).strip().lower()
+        try:
+            mode = VoiceMode(raw_mode)
+        except ValueError:
+            return jsonify({"error": f"Unsupported voice mode '{raw_mode}'."}), 400
+        active_voice.start_listening(mode)
+        return jsonify(active_voice.status())
+
+    @app.post("/api/voice/ptt/start")
+    def api_voice_ptt_start():
+        started = active_voice.start_ptt_recording()
+        status = active_voice.status()
+        if not started:
+            return jsonify({**status, "error": status.get("last_error") or "Microphone unavailable."}), 409
+        return jsonify(status)
+
+    @app.post("/api/voice/ptt/stop")
+    def api_voice_ptt_stop():
+        transcript, response = active_voice.stop_ptt_recording(speak_reply=True)
+        return jsonify(
+            {
+                "transcript": transcript,
+                "response": (
+                    {
+                        "text": response.text,
+                        "intent": response.intent,
+                        "provider": response.provider,
+                        "tools_used": list(response.tools_used),
+                    }
+                    if response is not None
+                    else None
+                ),
+                "voice": active_voice.status(),
+            }
+        )
+
+    @app.post("/api/voice/config")
+    def api_voice_config():
+        payload = request.get_json(silent=True) or {}
+        in_dev = payload.get("input_device_index")
+        out_dev = payload.get("output_device_index")
+        active_voice.configure(
+            speech_rate=int(payload["speech_rate"]) if payload.get("speech_rate") is not None else None,
+            volume=float(payload["volume"]) if payload.get("volume") is not None else None,
+            energy_threshold=(
+                float(payload["energy_threshold"]) if payload.get("energy_threshold") is not None else None
+            ),
+            speak_replies=bool(payload["speak_replies"]) if "speak_replies" in payload else None,
+            wake_word=str(payload["wake_word"]) if payload.get("wake_word") else None,
+            voice_id=str(payload["voice_id"]) if payload.get("voice_id") else None,
+            input_device_index=(int(in_dev) if in_dev not in (None, "") else None),
+            output_device_index=(int(out_dev) if out_dev not in (None, "") else None),
+            update_input_device="input_device_index" in payload,
+            update_output_device="output_device_index" in payload,
+        )
+        return jsonify(active_voice.status())
+
     @app.post("/api/voice/interrupt")
     def api_voice_interrupt():
         active_voice.interrupt_speech()
@@ -162,20 +405,36 @@ def create_workstation_app(
 
     @app.get("/api/vision/status")
     def api_vision_status():
-        return jsonify(active_vision.status())
+        include_cameras = request.args.get("probe", "0") == "1"
+        payload = dict(active_vision.status())
+        if include_cameras:
+            payload["available_cameras"] = list_available_cameras()
+        return jsonify(payload)
 
     @app.post("/api/vision/start")
     def api_vision_start():
-        started = active_vision.start_camera()
+        payload = request.get_json(silent=True) or {}
+        cam_idx = int(payload.get("camera_index", 0))
+        started = active_vision.start_camera(camera_index=cam_idx)
         status = active_vision.status()
         if not started:
-            return jsonify({**status, "error": "Unable to open local webcam."}), 409
+            return jsonify({**status, "error": f"Unable to open local webcam {cam_idx}."}), 409
         return jsonify(status)
 
     @app.post("/api/vision/stop")
     def api_vision_stop():
         active_vision.stop_camera()
         return jsonify(active_vision.status())
+
+    @app.post("/api/vision/describe")
+    def api_vision_describe():
+        if not active_vision.camera_active:
+            return jsonify({"error": "Camera is off. Enable camera first."}), 409
+        res = active_engine.process_command("what do you see")
+        if active_voice.config.speak_replies:
+            active_voice.speak_reply(res.text, blocking=False)
+        _emit_event("assistant", res.text, intent=res.intent, provider=res.provider, tools_used=res.tools_used, source="vision")
+        return jsonify({"text": res.text, "vision": active_vision.status()})
 
     @app.get("/api/vision/frame.jpg")
     def api_vision_frame():
@@ -197,6 +456,51 @@ def create_workstation_app(
             }
         )
 
+    @app.post("/api/hardware/connect")
+    def api_hardware_connect():
+        payload = request.get_json(silent=True) or {}
+        port = str(payload.get("port", "")).strip()
+        device_id = str(payload.get("device_id", "friday_node")).strip() or "friday_node"
+        platform = str(payload.get("platform", "arduino_uno")).strip() or "arduino_uno"
+        baudrate = int(payload.get("baudrate", 115200))
+        if not port:
+            return jsonify({"error": "Serial port is required (e.g., COM3)."}), 400
+        transport = SerialTransport(port=port, baudrate=baudrate)
+        try:
+            transport.connect()
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"error": f"Failed to open {port}: {exc}"}), 409
+        dev = HardwareDevice(
+            device_id=device_id,
+            platform=platform,
+            transport_type="serial",
+            endpoint=port,
+            capabilities=tuple(HardwareCommandType),
+        )
+        active_hal.register_device(dev, transport)
+        return jsonify({"connected": True, "devices": active_hal.list_devices()})
+
+    @app.post("/api/hardware/disconnect")
+    def api_hardware_disconnect():
+        payload = request.get_json(silent=True) or {}
+        device_id = str(payload.get("device_id", "")).strip()
+        entry = active_hal._devices.pop(device_id, None)  # noqa: SLF001
+        if entry is None:
+            return jsonify({"error": f"Device '{device_id}' not found."}), 404
+        _, transport = entry
+        transport.disconnect()
+        return jsonify({"disconnected": True, "devices": active_hal.list_devices()})
+
+    @app.post("/api/hardware/command")
+    def api_hardware_command():
+        payload = request.get_json(silent=True) or {}
+        device_id = str(payload.get("device_id", "")).strip()
+        command = str(payload.get("command", "PING")).strip().upper()
+        params = payload.get("params") or {}
+        resp = active_hal.execute(device_id=device_id, command=command, params=params)
+        status_code = 200 if resp.success else 400
+        return jsonify(asdict(resp)), status_code
+
     @app.post("/api/hardware/estop")
     def api_hardware_estop():
         results = active_hal.emergency_stop()
@@ -206,6 +510,11 @@ def create_workstation_app(
                 "results": [asdict(r) for r in results],
             }
         )
+
+    @app.post("/api/hardware/estop/clear")
+    def api_hardware_estop_clear():
+        active_hal.clear_emergency_stop()
+        return jsonify({"estop_active": active_hal.estop_active})
 
     @app.post("/api/proactive/toggle")
     def api_proactive_toggle():

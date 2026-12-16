@@ -112,3 +112,42 @@ def test_audio_device_enumeration_does_not_crash() -> None:
     outputs = list_output_devices()
     assert isinstance(inputs, list)
     assert isinstance(outputs, list)
+
+
+def test_resample_and_speech_sanitization() -> None:
+    from friday.audio import resample_audio, sanitize_speech_text
+
+    src = np.sin(np.linspace(0, 2 * np.pi, 4800, dtype=np.float32))
+    out = resample_audio(src, orig_sr=48000, target_sr=16000)
+    assert len(out) == 1600
+    assert out.dtype == np.float32
+
+    cleaned = sanitize_speech_text("**Battery** is `88%` -> see [link](https://example.com)")
+    assert "**" not in cleaned
+    assert "`" not in cleaned
+    assert "https://" not in cleaned
+    assert "88%" in cleaned
+
+
+def test_voice_subsystem_config_and_graceful_error_recovery(tmp_path: Path) -> None:
+    engine = FridayEngine(
+        config={"assistant_name": "FRIDAY", "user_name": "Samriddhi", "personality": "friendly"},
+        config_path=tmp_path / "config.json",
+        memory_path=tmp_path / "memory.json",
+        auto_discover_provider=False,
+    )
+    tts = MockTTS()
+    vs = VoiceSubsystem(engine=engine, stt=MockSTT("hello"), tts=tts)
+    vs.configure(speech_rate=210, volume=0.75, energy_threshold=0.025, speak_replies=False, voice_id="sapi:")
+    status = vs.status()
+    assert status["speech_rate"] == 210
+    assert status["volume"] == 0.75
+    assert status["energy_threshold"] == 0.025
+    assert status["speak_replies"] is False
+
+    # Unavailable microphone index should fail gracefully without raising
+    vs.configure(input_device_index=99999, update_input_device=True)
+    ok = vs.start_ptt_recording()
+    assert ok is False
+    assert vs.last_error is not None
+

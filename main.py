@@ -1,165 +1,55 @@
-from commands.greetings import greet
-from commands.time_commands import get_time
-from commands.date_commands import get_date
+"""Command-line interface entrypoint for FRIDAY."""
 
-from memory import remember, recall, forget
+from __future__ import annotations
 
-from config import load_config, save_config
-from pathlib import Path
+import logging
+import os
 
-config = load_config()
-if not Path("config.json").exists():
-    save_config(config)
-    
-ASSISTANT_NAME = config["assistant_name"]
-USER_NAME = config["user_name"]
-PERSONALITY = config["personality"]
+from dotenv import load_dotenv
 
-def clean_command(command):
-    command = command.lower()
-    command = command.strip()
-
-    command = command.replace("?", "")
-    command = command.replace("!", "")
-    command = command.replace(".", "")
-
-    if command.startswith("friday "):
-        command = command[7:]
-
-    return command
+from friday.engine import FridayEngine
 
 
-def get_intent(command):
-
-    command = clean_command(command)
-
-    if command in ["hello", "hi", "hey"]:
-        return "greeting"
-
-    elif command in ["how are you", "how are you doing"]:
-        return "status"
-
-    elif command in ["name", "what is your name", "who are you"]:
-        return "identity"
-
-    elif command in ["what is my name", "do you know my name"]:
-        return "user_name"
-
-    elif command in ["time", "what time is it", "tell me the time"]:
-        return "time"
-
-    elif command in [
-        "date",
-        "what is the date",
-        "what's the date",
-        "tell me the date",
-        "what day is it"
-    ]:
-        return "date"
-
-    elif command in ["what can you do", "help", "commands"]:
-        return "help"
-
-    elif command.startswith("remember"):
-        return "remember"
-    elif command.startswith("what do you remember about "):
-        return "recall"
-    elif command.startswith("forget "):
-        return "forget"
-    elif command in ["thanks", "thank you"]:
-        return "thanks"
-
-    elif command in ["bye", "goodbye", "quit", "exit"]:
-        return "exit"
-
-    else:
-        return "unknown"
+def configure_logging() -> None:
+    """Configure application logging using FRIDAY_LOG_LEVEL (default: WARNING)."""
+    level_name = os.getenv("FRIDAY_LOG_LEVEL", "WARNING").upper()
+    level = getattr(logging, level_name, logging.WARNING)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
 
 
-def process_command(command):
+def run_cli(engine: FridayEngine | None = None) -> None:
+    """Run the interactive terminal conversation loop."""
+    active_engine = engine or FridayEngine()
 
-    intent = get_intent(command)
-
-    if intent == "greeting":
-        print("FRIDAY: Hello! How are you?")
-
-    elif intent == "status":
-        print("FRIDAY: I am functioning perfectly. Thank you for asking.")
-
-    elif intent == "identity":
-        print("FRIDAY: My name is", ASSISTANT_NAME + ".")
-
-    elif intent == "user_name":
-        print("FRIDAY: Your name is", USER_NAME + ".")
-
-    elif intent == "time":
-        print("FRIDAY: The current time is", get_time())
-
-    elif intent == "date":
-        print("FRIDAY: Today's date is", get_date())
-
-    elif intent == "help":
-        print("\nFRIDAY can currently:")
-        print("- Greet you")
-        print("- Tell you the time")
-        print("- Tell you the date")
-        print("- Tell you your name")
-        print("- Tell you about itself")
-        print("- Respond to basic conversations")
-        print("- Shut down when asked")
-
-    elif intent == "remember":
-        memory_text = clean_command(command)
-
-        memory_text = memory_text.replace("remember ", "", 1)
-
-        if " is " in memory_text:
-            key, value = memory_text.split(" is ", 1)
-            remember(key, value)
-
-            print("FRIDAY: I'll remember that.")
+    for line in active_engine.greeting().splitlines():
+        if line.startswith("Type 'help'"):
+            print(line)
         else:
-            print("FRIDAY: Please tell me what you want me to remember.")
-    elif intent == "recall":
-        key = clean_command(command)
-        key = key.replace("what do you remember about ", "", 1)
-        value = recall(key)
-
-        if value is not None:
-            print("FRIDAY: " + key + " is " + value + ".")
-        else:
-            print("FRIDAY: I don't remember that yet.")
-    elif intent == "forget":
-        key = clean_command(command)
-        key = key.replace("forget ", "", 1)
-        if forget(key):
-            print ("FRIDAY: I have forgotten that.")
-        else:
-            print("FRIDAY: I don't have that memory.")
-
-    elif intent == "thanks":
-        print("FRIDAY: You're welcome.")
-
-    elif intent == "exit":
-        print("FRIDAY: Goodbye. Shutting down.")
-        return False
-
-    else:
-        print("FRIDAY: I am sorry, I don't understand that yet.")
-
-    return True
-
-
-def main():
-
-    greet(ASSISTANT_NAME)
+            print(f"{active_engine.assistant_name}: {line}")
 
     while True:
+        try:
+            command = input("\nYou: ")
+        except (KeyboardInterrupt, EOFError):
+            print(f"\n{active_engine.assistant_name}: Goodbye. Shutting down.")
+            break
 
-        command = input("\nYou: ")
+        response = active_engine.process_command(command)
+        print(f"{active_engine.assistant_name}: {response.text}")
 
-        if not process_command(command):
+        if response.should_exit:
             break
 
 
-main()
+def main() -> None:
+    """Initialize environment, logging, and start the FRIDAY CLI."""
+    load_dotenv()
+    configure_logging()
+    run_cli()
+
+
+if __name__ == "__main__":
+    main()

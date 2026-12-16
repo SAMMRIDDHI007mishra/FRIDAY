@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{{ assistant_name }} — Workstation</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="pulse-dot" id="brain-dot"></span>
+      <h1>{{ assistant_name }} WORKSTATION</h1>
+      <span class="badge" id="brain-badge">Brain: checking...</span>
+    </div>
+    <div class="header-meta">
+      <span class="badge">User: {{ user_name }}</span>
+      <span class="badge">Personality: {{ personality }}</span>
+      <button class="btn btn-danger" id="estop-btn" type="button">EMERGENCY STOP</button>
+    </div>
+  </header>
+
+  <main class="grid">
+    <!-- Main Interaction -->
+    <section class="panel panel-chat">
+      <div class="panel-header">
+        <h2>Core Interaction</h2>
+        <span class="subtle" id="last-intent">Ready</span>
+      </div>
+      <div class="chat-log" id="chat-log"></div>
+      <form class="chat-form" id="chat-form">
+        <input id="chat-input" type="text" placeholder="Ask {{ assistant_name }} (e.g. 'check battery', 'calculate sqrt(144)', 'help')..." autocomplete="off" />
+        <button class="btn btn-primary" type="submit">Send</button>
+      </form>
+    </section>
+
+    <!-- System Diagnostics & Proactive -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>System Diagnostics</h2>
+        <label class="toggle-label">
+          <input type="checkbox" id="proactive-toggle" />
+          Proactive Monitor
+        </label>
+      </div>
+      <pre class="mono-box" id="diagnostics-box">Loading diagnostics...</pre>
+      <div class="alerts-box" id="alerts-box"></div>
+    </section>
+
+    <!-- Visual Perception -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Visual Perception</h2>
+        <span class="badge" id="camera-indicator">CAMERA OFF</span>
+      </div>
+      <div class="controls-row">
+        <button class="btn btn-primary" id="cam-start-btn" type="button">Enable Camera</button>
+        <button class="btn btn-muted" id="cam-stop-btn" type="button">Stop Camera</button>
+      </div>
+      <div class="vision-frame-wrap">
+        <img id="vision-preview" alt="Local webcam preview (disabled)" hidden />
+        <p class="subtle" id="vision-notes">Camera is off by default for privacy.</p>
+      </div>
+    </section>
+
+    <!-- Voice & Hardware -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Voice &amp; Hardware HAL</h2>
+        <button class="btn btn-muted" id="voice-interrupt-btn" type="button">Stop Speech</button>
+      </div>
+      <div class="mono-box" id="voice-box">Checking audio devices...</div>
+      <div class="mono-box" id="hardware-box">Checking serial ports &amp; HAL...</div>
+    </section>
+
+    <!-- Memory Panel -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Long-Term Memory</h2>
+      </div>
+      <form class="controls-row" id="memory-search-form">
+        <input id="memory-query" type="text" placeholder="Search memories..." />
+        <button class="btn btn-muted" type="submit">Search</button>
+      </form>
+      <div class="list-box" id="memory-list"></div>
+    </section>
+
+    <!-- Active Tools & History -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Tool Registry &amp; Audit Log</h2>
+      </div>
+      <div class="list-box" id="tools-list"></div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

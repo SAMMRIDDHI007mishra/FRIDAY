@@ -6,6 +6,7 @@ from pathlib import Path
 
 from commands.date_commands import get_date
 from commands.time_commands import get_time
+from friday.memory.store import MEMORY_CATEGORIES, MemoryStore, is_potentially_sensitive
 from friday.tools.base import PermissionLevel, ToolDefinition, ToolResult
 from friday.tools.os_tools import (
     get_system_status,
@@ -17,17 +18,22 @@ from friday.tools.os_tools import (
     safe_calculate,
     search_permitted_files,
 )
-from friday.tools.registry import ToolRegistry
-from memory import MEMORY_FILE, forget, load_memory, recall, remember
+from friday.tools.registry import ConfirmationCallback, ToolRegistry
+from memory import MEMORY_FILE
 
 
 def build_default_registry(
     memory_path: Path = MEMORY_FILE,
+    memory_store: MemoryStore | None = None,
     allowed_roots: tuple[Path, ...] | None = None,
-    confirmation_callback=None,
+    confirmation_callback: ConfirmationCallback | None = None,
 ) -> ToolRegistry:
     """Create a ToolRegistry populated with safe read-only, memory, and confirmation-gated tools."""
     roots = allowed_roots or (Path.cwd(),)
+    store = memory_store or MemoryStore(
+        db_path=memory_path.with_suffix(".db"),
+        legacy_json_path=memory_path,
+    )
     registry = ToolRegistry(confirmation_callback=confirmation_callback)
 
     def _tool_time() -> ToolResult:
@@ -38,34 +44,65 @@ def build_default_registry(
         today = get_date()
         return ToolResult(success=True, verified=bool(today), output=today, data={"date": today})
 
-    def _tool_remember(key: str, value: str) -> ToolResult:
-        remember(key, value, memory_path=memory_path)
-        stored = recall(key.strip(), memory_path=memory_path)
-        verified = stored == value.strip()
+    def _tool_remember(key: str, value: str, category: str = "general", confirm_sensitive: bool = False) -> ToolResult:
+        if is_potentially_sensitive(key, value) and not confirm_sensitive:
+            return ToolResult(
+                success=False,
+                verified=False,
+                output="",
+                error=(
+                    f"'{key}' appears to contain sensitive data. Ask the user for explicit "
+                    "confirmation before storing sensitive memories."
+                ),
+            )
+        try:
+            rec = store.upsert(
+                key=key,
+                value=value,
+                category=category,
+                allow_sensitive=confirm_sensitive,
+            )
+        except (ValueError, PermissionError) as exc:
+            return ToolResult(success=False, verified=False, output="", error=str(exc))
+
+        verified_rec = store.get(rec.key)
+        verified = verified_rec is not None and verified_rec.value == rec.value
         return ToolResult(
             success=verified,
             verified=verified,
-            output=f"Remembered '{key.strip()}' = '{stored}'." if verified else "",
+            output=f"Remembered [{rec.category}] '{rec.key}' = '{rec.value}'." if verified else "",
             error=None if verified else "Memory write verification failed.",
         )
 
     def _tool_recall(key: str) -> ToolResult:
-        val = recall(key, memory_path=memory_path)
-        if val is None:
+        rec = store.get(key)
+        if rec is None:
             return ToolResult(success=True, verified=True, output=f"No memory found for '{key}'.")
-        return ToolResult(success=True, verified=True, output=f"{key}: {val}")
+        return ToolResult(success=True, verified=True, output=f"[{rec.category}] {rec.key}: {rec.value}")
+
+    def _tool_search_memories(query: str, limit: int = 10) -> ToolResult:
+        matches = store.search(query, limit=max(1, min(limit, 25)))
+        if not matches:
+            return ToolResult(success=True, verified=True, output=f"No memories matching '{query}'.")
+        lines = [f"- [{m.category}] {m.key}: {m.value}" for m in matches]
+        return ToolResult(
+            success=True,
+            verified=True,
+            output="\n".join(lines),
+            data={"count": len(matches)},
+        )
 
     def _tool_forget(key: str) -> ToolResult:
-        removed = forget(key, memory_path=memory_path)
+        removed = store.delete(key)
         msg = f"Forgot '{key}'." if removed else f"No memory named '{key}' existed."
         return ToolResult(success=True, verified=True, output=msg, data={"removed": removed})
 
-    def _tool_list_memories() -> ToolResult:
-        memories = load_memory(memory_path)
-        if not memories:
+    def _tool_list_memories(category: str = "") -> ToolResult:
+        records = store.list_all(category=category or None, limit=30)
+        if not records:
             return ToolResult(success=True, verified=True, output="No stored memories yet.")
-        lines = [f"- {k}: {v}" for k, v in memories.items()]
-        return ToolResult(success=True, verified=True, output="\n".join(lines), data={"count": len(memories)})
+        lines = [f"- [{m.category}] {m.key}: {m.value}" for m in records]
+        return ToolResult(success=True, verified=True, output="\n".join(lines), data={"count": len(records)})
 
     tools = [
         ToolDefinition(
@@ -159,12 +196,13 @@ def build_default_registry(
         ),
         ToolDefinition(
             name="remember_fact",
-            description="Save a persistent key-value memory about the user or project.",
+            description=f"Save a structured persistent memory. Categories: {', '.join(MEMORY_CATEGORIES)}.",
             parameters_schema={
                 "type": "object",
                 "properties": {
                     "key": {"type": "string", "description": "Short lowercase key."},
                     "value": {"type": "string", "description": "Value to remember."},
+                    "category": {"type": "string", "description": "Memory category (default: general)."},
                 },
                 "required": ["key", "value"],
             },
@@ -173,7 +211,7 @@ def build_default_registry(
         ),
         ToolDefinition(
             name="recall_fact",
-            description="Retrieve a stored persistent memory by key.",
+            description="Retrieve a stored persistent memory by exact key.",
             parameters_schema={
                 "type": "object",
                 "properties": {
@@ -183,6 +221,20 @@ def build_default_registry(
             },
             permission=PermissionLevel.READ_ONLY,
             handler=_tool_recall,
+        ),
+        ToolDefinition(
+            name="search_memories",
+            description="Search persistent long-term memories by relevance across keys, values, and categories.",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query or topic."},
+                    "limit": {"type": "integer", "description": "Maximum results (default 10)."},
+                },
+                "required": ["query"],
+            },
+            permission=PermissionLevel.READ_ONLY,
+            handler=_tool_search_memories,
         ),
         ToolDefinition(
             name="forget_fact",
@@ -199,8 +251,14 @@ def build_default_registry(
         ),
         ToolDefinition(
             name="list_memories",
-            description="List stored persistent memories.",
-            parameters_schema={"type": "object", "properties": {}, "required": []},
+            description="List stored persistent memories, optionally filtered by category.",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "description": "Optional category filter."},
+                },
+                "required": [],
+            },
             permission=PermissionLevel.READ_ONLY,
             handler=_tool_list_memories,
         ),

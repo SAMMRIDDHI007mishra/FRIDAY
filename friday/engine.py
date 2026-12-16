@@ -16,10 +16,11 @@ from friday.brain.context import ConversationContext
 from friday.brain.factory import create_provider
 from friday.brain.prompts import build_system_prompt
 from friday.core.agent import AgentLoop
+from friday.memory.store import DEFAULT_DB_PATH, MemoryStore
 from friday.models import EngineResponse
 from friday.tools.builtin import build_default_registry
 from friday.tools.registry import ConfirmationCallback, ToolRegistry
-from memory import MEMORY_FILE, forget, load_memory, recall, remember
+from memory import MEMORY_FILE
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ class FridayEngine:
         allowed_roots: tuple[Path, ...] | None = None,
         confirmation_callback: ConfirmationCallback | None = None,
         registry: ToolRegistry | None = None,
+        memory_store: MemoryStore | None = None,
         max_agent_steps: int = 5,
     ) -> None:
         self.config_path = config_path
@@ -55,6 +57,17 @@ class FridayEngine:
         self.user_name: str = str(self.config.get("user_name", "Samriddhi"))
         self.personality: str = str(self.config.get("personality", "friendly"))
 
+        if memory_store is not None:
+            self.memory_store = memory_store
+        else:
+            db_path = DEFAULT_DB_PATH if memory_path == MEMORY_FILE else memory_path.with_suffix(".db")
+            memory_enabled = bool(self.config.get("memory_enabled", True))
+            self.memory_store = MemoryStore(
+                db_path=db_path,
+                legacy_json_path=self.memory_path,
+                enabled=memory_enabled,
+            )
+
         if provider is not None:
             self.provider: LLMProvider | None = provider
         elif auto_discover_provider:
@@ -64,6 +77,7 @@ class FridayEngine:
 
         self.registry = registry or build_default_registry(
             memory_path=self.memory_path,
+            memory_store=self.memory_store,
             allowed_roots=self.allowed_roots,
             confirmation_callback=confirmation_callback,
         )
@@ -163,7 +177,7 @@ class FridayEngine:
 
     def _build_system_prompt(self) -> str:
         """Construct a system prompt reflecting identity, personality, and stored memories."""
-        memories = load_memory(self.memory_path)
+        memories = self.memory_store.as_dict(limit=25, include_sensitive=False)
         return build_system_prompt(
             assistant_name=self.assistant_name,
             user_name=self.user_name,
@@ -294,23 +308,26 @@ class FridayEngine:
                     intent=intent,
                 )
             key, value = pair
-            remember(key, value, memory_path=self.memory_path)
+            try:
+                self.memory_store.upsert(key, value)
+            except PermissionError as exc:
+                return EngineResponse(text=str(exc), intent=intent)
             reply = "I'll remember that."
             self._record_rule_turn(command, reply)
             return EngineResponse(text=reply, intent=intent)
 
         if intent == "recall":
             key = self.clean_command(command).replace("what do you remember about ", "", 1).strip()
-            value = recall(key, memory_path=self.memory_path)
-            if value is not None:
-                reply = f"{key} is {value}."
+            rec = self.memory_store.get(key)
+            if rec is not None:
+                reply = f"{key} is {rec.value}."
                 self._record_rule_turn(command, reply)
                 return EngineResponse(text=reply, intent=intent)
             return EngineResponse(text="I don't remember that yet.", intent=intent)
 
         if intent == "forget":
             key = self.clean_command(command).replace("forget ", "", 1).strip()
-            if forget(key, memory_path=self.memory_path):
+            if self.memory_store.delete(key):
                 reply = "I have forgotten that."
                 self._record_rule_turn(command, reply)
                 return EngineResponse(text=reply, intent=intent)

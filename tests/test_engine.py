@@ -79,7 +79,7 @@ def test_v05_basic_commands(tmp_path: Path, capsys) -> None:
     res_thanks = engine.process_command("thank you")
     assert res_thanks.intent == "thanks"
 
-    res_unknown = engine.process_command("calculate quantum gravity")
+    res_unknown = engine.process_command("dance on the ceiling")
     assert res_unknown.intent == "unknown"
 
     res_exit = engine.process_command("exit")

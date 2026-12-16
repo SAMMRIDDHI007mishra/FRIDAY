@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -13,3 +13,4 @@ class EngineResponse:
     intent: str
     should_exit: bool = False
     provider: str = "rules"
+    tools_used: tuple[str, ...] = field(default_factory=tuple)

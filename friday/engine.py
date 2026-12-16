@@ -1,4 +1,4 @@
-"""Core command-processing engine for FRIDAY, combining deterministic rules and LLM reasoning."""
+"""Core command-processing engine for FRIDAY, combining rules, tools, and bounded LLM reasoning."""
 
 from __future__ import annotations
 
@@ -11,18 +11,21 @@ from commands.date_commands import get_date
 from commands.greetings import get_greeting
 from commands.time_commands import get_time
 from config import CONFIG_FILE, load_config, save_config
-from friday.brain.base import ChatMessage, LLMProvider, LLMProviderError
+from friday.brain.base import LLMProvider, LLMProviderError
 from friday.brain.context import ConversationContext
 from friday.brain.factory import create_provider
 from friday.brain.prompts import build_system_prompt
+from friday.core.agent import AgentLoop
 from friday.models import EngineResponse
+from friday.tools.builtin import build_default_registry
+from friday.tools.registry import ConfirmationCallback, ToolRegistry
 from memory import MEMORY_FILE, forget, load_memory, recall, remember
 
 logger = logging.getLogger(__name__)
 
 
 class FridayEngine:
-    """Processes user inputs using an optional LLMProvider with offline rule-based fallback."""
+    """Processes user inputs using permissioned tools and an optional LLMProvider with rule fallback."""
 
     def __init__(
         self,
@@ -32,9 +35,14 @@ class FridayEngine:
         provider: LLMProvider | None = None,
         auto_discover_provider: bool = True,
         context_max_messages: int = 20,
+        allowed_roots: tuple[Path, ...] | None = None,
+        confirmation_callback: ConfirmationCallback | None = None,
+        registry: ToolRegistry | None = None,
+        max_agent_steps: int = 5,
     ) -> None:
         self.config_path = config_path
         self.memory_path = memory_path
+        self.allowed_roots = allowed_roots or (Path.cwd(),)
 
         if config is not None:
             self.config = config
@@ -54,7 +62,17 @@ class FridayEngine:
         else:
             self.provider = None
 
+        self.registry = registry or build_default_registry(
+            memory_path=self.memory_path,
+            allowed_roots=self.allowed_roots,
+            confirmation_callback=confirmation_callback,
+        )
+        self.max_agent_steps = max_agent_steps
         self.context = ConversationContext(max_messages=context_max_messages)
+
+    def set_confirmation_callback(self, callback: ConfirmationCallback | None) -> None:
+        """Attach or replace the confirmation callback on the underlying ToolRegistry."""
+        self.registry.set_confirmation_callback(callback)
 
     def active_provider_name(self) -> str:
         """Return the active LLM provider name, or 'rules' when running offline."""
@@ -81,7 +99,7 @@ class FridayEngine:
         return cleaned
 
     def get_intent(self, command: str) -> str:
-        """Identify the user's intent from normalized command text."""
+        """Identify deterministic command intents before falling back to the agent loop."""
         cleaned = self.clean_command(command)
 
         if not cleaned:
@@ -104,6 +122,10 @@ class FridayEngine:
             "what day is it",
         ]:
             return "date"
+        if cleaned in ["system status", "battery", "check battery", "check my battery"]:
+            return "system_status"
+        if cleaned.startswith("calculate "):
+            return "calculate"
         if cleaned in ["what can you do", "help", "commands"]:
             return "help"
         if cleaned.startswith("remember"):
@@ -149,30 +171,37 @@ class FridayEngine:
             memories=memories,
         )
 
-    def _respond_with_llm(self, command: str, intent_label: str) -> EngineResponse | None:
-        """Send user input to the configured LLMProvider, returning None on unavailability or error."""
+    def _respond_with_agent(self, command: str, intent_label: str) -> EngineResponse | None:
+        """Run the bounded AgentLoop when an LLMProvider is available."""
         if self.provider is None or not self.provider.is_available():
             return None
 
-        pending_user = ChatMessage(role="user", content=command)
-        messages = [
-            *self.context.get_messages(system_prompt=self._build_system_prompt()),
-            pending_user,
-        ]
-
+        agent = AgentLoop(
+            provider=self.provider,
+            registry=self.registry,
+            max_steps=self.max_agent_steps,
+        )
         try:
-            brain_response = self.provider.generate(messages)
+            run_result = agent.run(
+                system_prompt=self._build_system_prompt(),
+                history=self.context.get_messages(),
+                user_input=command,
+            )
         except LLMProviderError as exc:
-            logger.warning("LLM provider '%s' failed; falling back to rules: %s", self.provider.name, exc)
+            logger.warning(
+                "LLM provider '%s' failed; falling back to rules: %s",
+                self.provider.name,
+                exc,
+            )
             return None
 
-        reply_text = brain_response.text or "I didn't receive a response from my language model."
         self.context.add_user_message(command)
-        self.context.add_assistant_message(reply_text)
+        self.context.add_assistant_message(run_result.text)
         return EngineResponse(
-            text=reply_text,
+            text=run_result.text,
             intent=intent_label,
-            provider=brain_response.provider or self.provider.name,
+            provider=run_result.provider,
+            tools_used=tuple(run_result.tools_used),
         )
 
     def _record_rule_turn(self, command: str, reply: str) -> None:
@@ -218,16 +247,39 @@ class FridayEngine:
             self._record_rule_turn(command, reply)
             return EngineResponse(text=reply, intent=intent)
 
+        if intent == "system_status":
+            res = self.registry.execute("get_system_status")
+            reply = res.output if res.success else (res.error or "Could not check system status.")
+            self._record_rule_turn(command, reply)
+            return EngineResponse(
+                text=reply,
+                intent=intent,
+                tools_used=("get_system_status",),
+            )
+
+        if intent == "calculate":
+            raw_expr = self._strip_assistant_prefix(command.strip()).strip()
+            expr = raw_expr[len("calculate ") :].strip()
+            res = self.registry.execute("calculate", {"expression": expr})
+            reply = res.output if res.success else (res.error or "Calculation failed.")
+            self._record_rule_turn(command, reply)
+            return EngineResponse(
+                text=reply,
+                intent=intent,
+                tools_used=("calculate",),
+            )
+
         if intent == "help":
             mode = self.active_provider_name()
             help_text = "\n".join(
                 [
                     f"{self.assistant_name} can currently:",
-                    f"(Brain mode: {mode})",
+                    f"(Brain mode: {mode} | Registered tools: {len(self.registry.list_tools())})",
                     "- Greet you and hold natural conversations (when an LLM provider is active)",
-                    "- Tell you the time",
-                    "- Tell you the date",
-                    "- Tell you your name and identity",
+                    "- Tell you the time and date",
+                    "- Check system status and battery ('system status' / 'check battery')",
+                    "- Calculate math expressions safely ('calculate (12 * 4) + sqrt(16)')",
+                    "- Search/read permitted files & PDFs via the agent loop",
                     "- Remember, recall, and forget facts (e.g., 'remember favorite color is blue')",
                     "- Shut down when asked",
                 ]
@@ -264,12 +316,11 @@ class FridayEngine:
                 return EngineResponse(text=reply, intent=intent)
             return EngineResponse(text="I don't have that memory.", intent=intent)
 
-        # Conversational intents & open-ended natural language: use LLM if available, else rule fallback.
         if intent in ("greeting", "status", "thanks", "unknown"):
             llm_label = "llm" if intent == "unknown" else intent
-            llm_response = self._respond_with_llm(command, intent_label=llm_label)
-            if llm_response is not None:
-                return llm_response
+            agent_response = self._respond_with_agent(command, intent_label=llm_label)
+            if agent_response is not None:
+                return agent_response
 
         if intent == "greeting":
             return EngineResponse(text="Hello! How are you?", intent=intent)

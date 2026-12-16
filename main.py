@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+from typing import Any
 
 from dotenv import load_dotenv
 
 from friday.engine import FridayEngine
+from friday.tools.base import ToolDefinition
 
 
 def configure_logging() -> None:
@@ -20,9 +22,21 @@ def configure_logging() -> None:
     )
 
 
+def cli_confirmation_prompt(tool: ToolDefinition, arguments: dict[str, Any]) -> bool:
+    """Prompt the user in the terminal before running a confirmation-gated tool."""
+    print(f"\n[PERMISSION REQUIRED] Tool '{tool.name}' wants to run with arguments: {arguments}")
+    try:
+        answer = input("Approve? [y/N]: ").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        return False
+    return answer in ("y", "yes")
+
+
 def run_cli(engine: FridayEngine | None = None) -> None:
     """Run the interactive terminal conversation loop."""
-    active_engine = engine or FridayEngine()
+    active_engine = engine or FridayEngine(confirmation_callback=cli_confirmation_prompt)
+    if engine is not None:
+        active_engine.set_confirmation_callback(cli_confirmation_prompt)
 
     for line in active_engine.greeting().splitlines():
         if line.startswith("Type 'help'"):

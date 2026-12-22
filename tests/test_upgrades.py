@@ -245,3 +245,90 @@ def test_workstation_new_endpoints_and_streaming(tmp_path: Path):
     assert client.get("/api/brain/status").status_code == 200
     assert client.post("/api/brain/switch", json={"provider": "offline"}).get_json()["active"]["provider"] == "rules"
     assert sys.version_info >= (3, 10)
+
+
+def test_tts_normalization_and_sanitization_stability():
+    import numpy as np
+    from friday.audio.tts import _normalize_and_envelope, sanitize_speech_text
+
+    # No raw markdown, URLs, or pipes spoken aloud
+    clean = sanitize_speech_text("**Hello** | check https://example.com `code`")
+    assert "http" not in clean and "**" not in clean and "|" not in clean and "`" not in clean
+
+    # Normalized audio stays clipped safely below 0.88 and starts/ends at 0 (no pops)
+    loud = np.ones(4800, dtype=np.float32) * 0.9 * np.sin(np.linspace(0, 100, 4800, dtype=np.float32))
+    out = _normalize_and_envelope(loud, 48000, volume=1.0)
+    assert float(np.max(np.abs(out))) <= 0.881
+    assert abs(float(out[0])) < 1e-4 and abs(float(out[-1])) < 1e-4
+
+
+def test_vision_natural_descriptions_and_hand_object_association():
+    from friday.vision.models import (
+        BoundingBox,
+        DetectedObject,
+        FaceObservation,
+        GestureType,
+        HandObservation,
+        HeadOrientation,
+        Landmark3D,
+        VisionFrameResult,
+    )
+    from friday.vision.subsystem import VisionSubsystem, _associate_held_objects
+
+    # Hand positioned at x=0.3..0.4, y=0.4..0.55 on a 640x480 frame
+    hand = HandObservation(
+        handedness="Right",
+        gesture=GestureType.OPEN_PALM,
+        confidence=0.95,
+        landmarks=tuple(Landmark3D(x=0.35, y=0.48, z=0.0) for _ in range(21)),
+    )
+    held_bottle = DetectedObject(label="bottle", confidence=0.89, bbox=BoundingBox(200, 200, 60, 110))
+    bg_chair = DetectedObject(label="chair", confidence=0.82, bbox=BoundingBox(500, 300, 100, 140))
+    person = DetectedObject(label="person", confidence=0.95, bbox=BoundingBox(100, 50, 300, 400))
+
+    held, bg = _associate_held_objects([hand], [held_bottle, bg_chair, person], width=640, height=480)
+    assert [o.label for o in held] == ["bottle"]
+    assert [o.label for o in bg] == ["chair"]  # excludes person AND excludes held bottle
+
+    vis = VisionSubsystem()
+    vis._last_result = VisionFrameResult(
+        timestamp="2026-12-22T12:00:00+00:00",
+        camera_active=True,
+        indicator_text="LIVE • LOCAL",
+        faces=(
+            FaceObservation(
+                bbox=BoundingBox(200, 80, 120, 120),
+                eye_count=2,
+                head_orientation=HeadOrientation(yaw_deg=2.5, pitch_deg=-3.1, roll_deg=0.4),
+                gaze_direction="facing_camera",
+                visible_expression_cue="visible_smile_cue",
+            ),
+        ),
+        hands=(hand,),
+        objects=(held_bottle, bg_chair),
+    )
+    vis._last_held_descriptions = ["blue bottle"]
+    vis._last_bg_descriptions = ["chair"]
+
+    general = vis.describe_scene("general")
+    held_text = vis.describe_scene("held_object")
+    expr_text = vis.describe_scene("expression")
+
+    for spoken in (general, held_text, expr_text):
+        assert "%" not in spoken
+        assert "°" not in spoken
+        assert "yaw" not in spoken.lower()
+        assert "pitch" not in spoken.lower()
+        assert "visible_smile_cue" not in spoken
+        assert "neutral_or_relaxed" not in spoken
+        assert "confidence" not in spoken.lower()
+
+    assert "blue bottle" in held_text.lower()
+    assert "smiling" in expr_text.lower()
+
+
+def test_engine_routes_natural_vision_focus_queries(tmp_path: Path):
+    engine = FridayEngine(memory_path=tmp_path / "m.json", auto_discover_provider=False)
+    assert engine.get_intent("What am I holding?") == "vision_held"
+    assert engine.get_intent("Describe my facial expression") == "vision_expression"
+    assert engine.get_intent("FRIDAY, what can you see?") == "vision_describe"

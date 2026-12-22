@@ -270,9 +270,34 @@ class FridayEngine:
             "running apps",
         ]:
             return "running_processes"
+        if any(
+            phrase in cleaned
+            for phrase in (
+                "what am i holding",
+                "what is in my hand",
+                "whats in my hand",
+                "object in my hand",
+                "holding in my hand",
+            )
+        ):
+            return "vision_held"
+        if any(
+            phrase in cleaned
+            for phrase in (
+                "facial expression",
+                "what is my expression",
+                "describe my expression",
+                "how do i look",
+                "am i smiling",
+                "my face look",
+            )
+        ):
+            return "vision_expression"
         if cleaned in [
             "what do you see",
+            "what can you see",
             "describe camera",
+            "describe the camera",
             "describe what you see",
             "look at the camera",
         ]:
@@ -556,8 +581,13 @@ class FridayEngine:
                 tools_used=("get_running_processes",),
             )
 
-        if intent == "vision_describe":
-            res = self.registry.execute("describe_camera_view")
+        if intent in ("vision_describe", "vision_held", "vision_expression"):
+            focus = (
+                "held_object"
+                if intent == "vision_held"
+                else ("expression" if intent == "vision_expression" else "general")
+            )
+            res = self.registry.execute("describe_camera_view", {"focus": focus})
             reply = res.output if res.success else (res.error or "Camera inspection unavailable.")
             self._record_rule_turn(command, reply, intent=intent, tools_used=("describe_camera_view",))
             return EngineResponse(

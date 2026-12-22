@@ -50,7 +50,9 @@ def test_workstation_ui_endpoints_wire_to_real_subsystems(tmp_path: Path) -> Non
     # Main HTML page loads
     page = client.get("/")
     assert page.status_code == 200
-    assert b"FRIDAY WORKSTATION" in page.data
+    assert b"FRIDAY" in page.data
+    assert b"chat-log" in page.data
+    assert b"settings-drawer" in page.data
 
     # Chat endpoint executes real engine logic
     chat = client.post("/api/chat", json={"message": "calculate 10 + 15", "speak": False})

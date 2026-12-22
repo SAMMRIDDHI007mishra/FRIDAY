@@ -3,49 +3,200 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{{ assistant_name }} — Workstation</title>
+  <title>{{ assistant_name }}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <span class="pulse-dot" id="brain-dot"></span>
-      <h1>{{ assistant_name }} WORKSTATION</h1>
-      <span class="badge" id="brain-badge">Brain: checking...</span>
-      <span class="badge" id="voice-state-badge">Voice: IDLE</span>
+    <div class="topbar-left">
+      <span class="status-dot" id="brain-dot"></span>
+      <span class="brand-name">{{ assistant_name }}</span>
+      <span class="pill" id="brain-badge">Connecting…</span>
+      <span class="pill" id="voice-state-badge">Voice idle</span>
     </div>
-    <div class="header-meta">
-      <span class="badge">User: {{ user_name }}</span>
-      <span class="badge">Personality: {{ personality }}</span>
-      <button class="btn btn-danger" id="estop-btn" type="button">EMERGENCY STOP</button>
+    <div class="topbar-right">
+      <span class="pill pill-subtle" id="camera-indicator">Camera off</span>
+      <button class="btn btn-ghost btn-sm" id="settings-toggle-btn" type="button">Settings</button>
+      <button class="btn btn-danger btn-sm" id="estop-btn" type="button" title="Latch hardware emergency stop">ESTOP</button>
     </div>
   </header>
 
   <div class="confirm-banner" id="confirm-banner" hidden></div>
 
-  <main class="grid">
-    <!-- Main Interaction -->
-    <section class="panel panel-chat">
-      <div class="panel-header">
-        <h2>Core Interaction</h2>
-        <span class="subtle" id="last-intent">Ready</span>
-      </div>
-      <div class="chat-log" id="chat-log"></div>
-      <form class="chat-form" id="chat-form">
-        <button class="btn btn-ptt" id="ptt-btn" type="button" title="Click to start/stop Push-to-Talk recording">Talk (Mic)</button>
-        <input id="chat-input" type="text" placeholder="Ask {{ assistant_name }} or click Talk (Mic)..." autocomplete="off" />
-        <button class="btn btn-primary" type="submit">Send</button>
-      </form>
-    </section>
+  <div class="shell">
+    <!-- Left Compact System Sidebar + Camera -->
+    <aside class="sidebar">
+      <section class="sb-section">
+        <div class="sb-title">System</div>
+        <div class="stat-list">
+          <div class="stat-row"><span>AI Model</span><strong id="sb-brain">—</strong></div>
+          <div class="stat-row"><span>Memory</span><strong id="sb-memory">—</strong></div>
+          <div class="stat-row"><span>Voice</span><strong id="sb-voice">Idle</strong></div>
+          <div class="stat-row"><span>Hardware</span><strong id="sb-hardware">None</strong></div>
+          <div class="stat-row"><span>CPU / RAM</span><strong id="sb-perf">—</strong></div>
+          <div class="stat-row"><span>Battery</span><strong id="sb-battery">—</strong></div>
+        </div>
+        <div class="alerts-box" id="alerts-box" hidden></div>
+      </section>
 
-    <!-- Voice Controls -->
-    <section class="panel">
-      <div class="panel-header">
-        <h2>Voice &amp; Audio Pipeline</h2>
-        <button class="btn btn-muted" id="voice-interrupt-btn" type="button">Stop Speech</button>
+      <section class="sb-section sb-camera">
+        <div class="sb-head">
+          <span class="sb-title">Camera</span>
+          <div class="btn-group">
+            <button class="btn btn-ghost btn-xs" id="cam-start-btn" type="button">On</button>
+            <button class="btn btn-ghost btn-xs" id="cam-stop-btn" type="button">Off</button>
+          </div>
+        </div>
+        <div class="cam-box">
+          <img id="vision-preview" alt="Local camera preview" hidden />
+          <div class="cam-empty" id="cam-empty">Off for privacy</div>
+        </div>
+        <p class="cam-desc" id="vision-notes">Enable the camera to analyze objects or expressions locally.</p>
+        <div class="cam-actions">
+          <button class="btn btn-subtle btn-xs" id="cam-describe-btn" type="button">Scene</button>
+          <button class="btn btn-subtle btn-xs" id="cam-held-btn" type="button">Held item</button>
+          <button class="btn btn-subtle btn-xs" id="cam-expr-btn" type="button">Expression</button>
+        </div>
+      </section>
+
+      <div class="sb-footer">
+        <span class="muted">{{ user_name }} · {{ personality }}</span>
       </div>
-      <div class="controls-row">
-        <label class="field-label">Mode
+    </aside>
+
+    <!-- Main Conversation Workspace -->
+    <main class="workspace">
+      <div class="chat-scroll" id="chat-log">
+        <div class="welcome" id="welcome-msg">
+          <div class="welcome-title">{{ assistant_name }} is ready</div>
+          <div class="welcome-sub">Ask a question, speak via mic, manage tasks, or analyze what’s in view.</div>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="mic-bar" id="mic-bar" hidden>
+          <span class="mic-dot"></span>
+          <span id="mic-bar-label">Listening…</span>
+          <div class="level-track"><div class="level-fill" id="mic-level-bar"></div></div>
+        </div>
+        <form class="composer" id="chat-form">
+          <button class="btn btn-icon" id="ptt-btn" type="button" title="Push to talk">Mic</button>
+          <input id="chat-input" type="text" placeholder="Message {{ assistant_name }}…" autocomplete="off" />
+          <button class="btn btn-ghost btn-sm" id="voice-interrupt-btn" type="button" title="Stop speaking">Stop</button>
+          <button class="btn btn-accent btn-sm" type="submit">Send</button>
+        </form>
+        <div class="composer-meta">
+          <span id="last-intent" class="muted">Ready</span>
+          <span id="voice-hint" class="muted"></span>
+        </div>
+      </div>
+    </main>
+
+    <!-- Right Tabbed Rail: Tasks, Memory, Activity -->
+    <aside class="rail">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="tasks" type="button">Tasks</button>
+        <button class="tab" data-tab="memory" type="button">Memory</button>
+        <button class="tab" data-tab="activity" type="button">Activity</button>
+      </div>
+
+      <div class="tab-panel active" id="tab-tasks">
+        <form class="stack-form" id="task-add-form">
+          <input id="task-title" type="text" placeholder="New task…" required />
+          <div class="row-2">
+            <input id="task-due" type="text" placeholder="Due (e.g. Friday)" />
+            <select id="task-priority">
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="urgent">Urgent</option>
+              <option value="low">Low</option>
+            </select>
+          </div>
+          <button class="btn btn-subtle btn-xs" type="submit">Add task</button>
+        </form>
+        <form class="stack-form" id="reminder-add-form">
+          <input id="rem-msg" type="text" placeholder="Remind me to…" required />
+          <div class="row-2">
+            <input id="rem-when" type="text" placeholder="in 30m / 7pm" required />
+            <button class="btn btn-subtle btn-xs" type="submit">Remind</button>
+          </div>
+        </form>
+        <div class="rail-head">
+          <span class="muted">Pending</span>
+          <button class="link-btn" id="daily-summary-btn" type="button">Summary</button>
+        </div>
+        <div class="rail-list" id="tasks-list"></div>
+      </div>
+
+      <div class="tab-panel" id="tab-memory">
+        <form class="row-2" id="memory-search-form">
+          <input id="memory-query" type="text" placeholder="Search…" />
+          <button class="btn btn-subtle btn-xs" type="submit">Find</button>
+        </form>
+        <div class="rail-head">
+          <button class="link-btn" id="episodes-btn" type="button">Past chats</button>
+          <button class="link-btn" id="mem-consolidate-btn" type="button">Consolidate</button>
+        </div>
+        <form class="stack-form" id="memory-add-form">
+          <input id="mem-key" type="text" placeholder="Key (e.g. subjects)" required />
+          <div class="row-2">
+            <input id="mem-value" type="text" placeholder="Value" required />
+            <select id="mem-category">
+              <option value="general">general</option>
+              <option value="preferences">preferences</option>
+              <option value="personal">personal</option>
+              <option value="projects">projects</option>
+              <option value="goals">goals</option>
+              <option value="tasks">tasks</option>
+              <option value="decisions">decisions</option>
+            </select>
+          </div>
+          <button class="btn btn-subtle btn-xs" type="submit">Save memory</button>
+        </form>
+        <div class="rail-list" id="memory-list"></div>
+      </div>
+
+      <div class="tab-panel" id="tab-activity">
+        <div class="rail-head">
+          <span class="muted" id="tools-summary">Tools &amp; audit</span>
+        </div>
+        <div class="rail-list" id="tools-list"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Slide-over Settings Drawer -->
+  <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+  <aside class="drawer" id="settings-drawer" hidden>
+    <div class="drawer-head">
+      <h2>Settings</h2>
+      <button class="btn btn-ghost btn-xs" id="settings-close-btn" type="button">Close</button>
+    </div>
+
+    <div class="drawer-section">
+      <div class="sb-title">AI Provider</div>
+      <div class="stack-form">
+        <label class="field"><span>Mode</span>
+          <select id="brain-provider-select">
+            <option value="auto">Auto (Failover Chain)</option>
+            <option value="gemini">Gemini</option>
+            <option value="openai">OpenAI / Compatible</option>
+            <option value="ollama">Ollama (Local)</option>
+            <option value="offline">Offline Rules</option>
+          </select>
+        </label>
+        <label class="field"><span>Model override (optional)</span>
+          <input id="brain-model-input" type="text" placeholder="e.g. gemini-3.5-flash-lite" />
+        </label>
+        <button class="btn btn-accent btn-xs" id="brain-switch-btn" type="button">Apply provider</button>
+      </div>
+      <pre class="diag-pre" id="diagnostics-box">—</pre>
+    </div>
+
+    <div class="drawer-section">
+      <div class="sb-title">Voice &amp; Audio</div>
+      <div class="stack-form">
+        <label class="field"><span>Mode</span>
           <select id="voice-mode-select">
             <option value="off">Off</option>
             <option value="push_to_talk">Push-to-Talk</option>
@@ -53,164 +204,46 @@
             <option value="continuous">Continuous</option>
           </select>
         </label>
-        <label class="toggle-label">
-          <input type="checkbox" id="speak-replies-toggle" checked />
-          Speak Replies
-        </label>
+        <label class="check-row"><input type="checkbox" id="speak-replies-toggle" checked /> Speak replies aloud</label>
+        <label class="field"><span>Microphone</span><select id="mic-device-select"></select></label>
+        <label class="field"><span>Speaker</span><select id="spk-device-select"></select></label>
+        <label class="field"><span>Voice</span><select id="voice-id-select"></select></label>
+        <label class="field"><span>Speed <em id="rate-val">185</em></span><input type="range" id="voice-rate" min="120" max="260" value="185" /></label>
+        <label class="field"><span>Volume <em id="vol-val">95%</em></span><input type="range" id="voice-vol" min="0" max="100" value="95" /></label>
+        <label class="field"><span>Mic threshold <em id="sens-val">0.015</em></span><input type="range" id="voice-sens" min="0.004" max="0.08" step="0.002" value="0.015" /></label>
       </div>
-      <div class="controls-row">
-        <label class="field-label">Mic
-          <select id="mic-device-select"></select>
-        </label>
-        <label class="field-label">Speaker
-          <select id="spk-device-select"></select>
-        </label>
-      </div>
-      <div class="controls-row">
-        <label class="field-label">Voice
-          <select id="voice-id-select"></select>
-        </label>
-      </div>
-      <div class="sliders-row">
-        <label class="field-label">Speed <span id="rate-val">185</span>
-          <input type="range" id="voice-rate" min="110" max="280" value="185" />
-        </label>
-        <label class="field-label">Volume <span id="vol-val">95%</span>
-          <input type="range" id="voice-vol" min="0" max="100" value="95" />
-        </label>
-        <label class="field-label">Mic Threshold <span id="sens-val">0.015</span>
-          <input type="range" id="voice-sens" min="0.004" max="0.08" step="0.002" value="0.015" />
-        </label>
-      </div>
-      <div class="level-meter-wrap" title="Live Microphone Input Level">
-        <div class="level-meter-fill" id="mic-level-bar"></div>
-      </div>
-      <pre class="mono-box" id="voice-box">Checking audio devices...</pre>
-    </section>
+      <pre class="diag-pre" id="voice-box">—</pre>
+    </div>
 
-    <!-- Visual Perception -->
-    <section class="panel">
-      <div class="panel-header">
-        <h2>Visual Perception</h2>
-        <span class="badge" id="camera-indicator">CAMERA OFF</span>
+    <div class="drawer-section">
+      <div class="sb-title">Camera &amp; Monitoring</div>
+      <div class="stack-form">
+        <label class="field"><span>Camera device</span><select id="camera-select"></select></label>
+        <label class="check-row"><input type="checkbox" id="proactive-toggle" /> Enable proactive deadline &amp; battery alerts</label>
       </div>
-      <div class="controls-row">
-        <select id="camera-select" title="Webcam device"></select>
-        <button class="btn btn-primary" id="cam-start-btn" type="button">Enable Camera</button>
-        <button class="btn btn-muted" id="cam-stop-btn" type="button">Stop Camera</button>
-        <button class="btn btn-muted" id="cam-describe-btn" type="button">Analyze Frame</button>
-      </div>
-      <div class="vision-frame-wrap">
-        <img id="vision-preview" alt="Local webcam preview (disabled)" hidden />
-        <p class="subtle" id="vision-notes">Camera is off by default for privacy.</p>
-      </div>
-    </section>
+    </div>
 
-    <!-- System Diagnostics & Proactive -->
-    <section class="panel">
-      <div class="panel-header">
-        <h2>System Diagnostics &amp; AI Brain</h2>
-        <label class="toggle-label">
-          <input type="checkbox" id="proactive-toggle" />
-          Proactive Monitor
-        </label>
+    <div class="drawer-section">
+      <div class="sb-head">
+        <span class="sb-title">Hardware (Serial)</span>
+        <button class="link-btn" id="estop-clear-btn" type="button">Clear ESTOP</button>
       </div>
-      <div class="controls-row">
-        <select id="brain-provider-select" title="Switch AI Provider">
-          <option value="auto">Auto (Failover Chain)</option>
-          <option value="gemini">Gemini</option>
-          <option value="openai">OpenAI / Compatible</option>
-          <option value="ollama">Ollama (Local)</option>
-          <option value="offline">Offline Rules</option>
-        </select>
-        <input id="brain-model-input" type="text" placeholder="Optional model override" />
-        <button class="btn btn-primary" id="brain-switch-btn" type="button">Apply</button>
+      <div class="stack-form">
+        <div class="row-2">
+          <select id="serial-port-select"></select>
+          <input id="hw-device-id" type="text" value="desk_node" placeholder="Device ID" />
+        </div>
+        <button class="btn btn-subtle btn-xs" id="hw-connect-btn" type="button">Connect</button>
+        <div class="btn-group">
+          <button class="btn btn-ghost btn-xs" id="hw-ping-btn" type="button">Ping</button>
+          <button class="btn btn-ghost btn-xs" id="hw-temp-btn" type="button">Temp</button>
+          <button class="btn btn-ghost btn-xs" id="hw-led-on-btn" type="button">LED On</button>
+          <button class="btn btn-ghost btn-xs" id="hw-led-off-btn" type="button">LED Off</button>
+        </div>
       </div>
-      <pre class="mono-box" id="diagnostics-box">Loading diagnostics...</pre>
-      <div class="alerts-box" id="alerts-box"></div>
-    </section>
-
-    <!-- Tasks & Reminders -->
-    <section class="panel">
-      <div class="panel-header">
-        <h2>Tasks &amp; Reminders</h2>
-        <button class="btn btn-muted" id="daily-summary-btn" type="button">Daily Summary</button>
-      </div>
-      <form class="controls-row" id="task-add-form">
-        <input id="task-title" type="text" placeholder="New task title..." required />
-        <input id="task-due" type="text" placeholder="Due (e.g. tomorrow 7pm)" />
-        <select id="task-priority">
-          <option value="medium">medium</option>
-          <option value="high">high</option>
-          <option value="urgent">urgent</option>
-          <option value="low">low</option>
-        </select>
-        <button class="btn btn-primary" type="submit">Add Task</button>
-      </form>
-      <form class="controls-row" id="reminder-add-form">
-        <input id="rem-msg" type="text" placeholder="Remind me to..." required />
-        <input id="rem-when" type="text" placeholder="When (e.g. in 30 minutes)" required />
-        <button class="btn btn-muted" type="submit">Set Reminder</button>
-      </form>
-      <div class="list-box" id="tasks-list"></div>
-    </section>
-
-    <!-- Physical Hardware HAL -->
-    <section class="panel">
-      <div class="panel-header">
-        <h2>Hardware HAL (Arduino / ESP32)</h2>
-        <button class="btn btn-muted" id="estop-clear-btn" type="button">Clear ESTOP</button>
-      </div>
-      <div class="controls-row">
-        <select id="serial-port-select"></select>
-        <input id="hw-device-id" type="text" value="desk_node" placeholder="Device ID" />
-        <button class="btn btn-primary" id="hw-connect-btn" type="button">Connect</button>
-      </div>
-      <div class="controls-row" id="hw-cmd-row">
-        <button class="btn btn-muted" id="hw-ping-btn" type="button">Ping Device</button>
-        <button class="btn btn-muted" id="hw-temp-btn" type="button">Read Temp</button>
-        <button class="btn btn-muted" id="hw-led-on-btn" type="button">LED ON</button>
-        <button class="btn btn-muted" id="hw-led-off-btn" type="button">LED OFF</button>
-      </div>
-      <pre class="mono-box" id="hardware-box">Checking serial ports &amp; HAL...</pre>
-    </section>
-
-    <!-- Memory Panel -->
-    <section class="panel">
-      <div class="panel-header">
-        <h2>Semantic &amp; Episodic Memory</h2>
-        <button class="btn btn-muted" id="mem-consolidate-btn" type="button">Consolidate</button>
-      </div>
-      <form class="controls-row" id="memory-search-form">
-        <input id="memory-query" type="text" placeholder="Search memories or past chats..." />
-        <button class="btn btn-muted" type="submit">Search</button>
-        <button class="btn btn-muted" id="episodes-btn" type="button">Past Chats</button>
-      </form>
-      <form class="controls-row" id="memory-add-form">
-        <input id="mem-key" type="text" placeholder="Key (e.g. current project)" required />
-        <input id="mem-value" type="text" placeholder="Value" required />
-        <select id="mem-category">
-          <option value="general">general</option>
-          <option value="preferences">preferences</option>
-          <option value="personal">personal</option>
-          <option value="projects">projects</option>
-          <option value="goals">goals</option>
-          <option value="tasks">tasks</option>
-          <option value="decisions">decisions</option>
-        </select>
-        <button class="btn btn-primary" type="submit">Save</button>
-      </form>
-      <div class="list-box" id="memory-list"></div>
-    </section>
-
-    <!-- Active Tools & History -->
-    <section class="panel">
-      <div class="panel-header">
-        <h2>Tool Registry &amp; Audit Log</h2>
-      </div>
-      <div class="list-box" id="tools-list"></div>
-    </section>
-  </main>
+      <pre class="diag-pre" id="hardware-box">—</pre>
+    </div>
+  </aside>
 
   <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>

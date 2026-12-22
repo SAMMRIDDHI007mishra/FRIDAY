@@ -260,28 +260,28 @@ def build_default_registry(
         text = tasks.format_daily_summary_text()
         return ToolResult(success=True, verified=True, output=text)
 
-    def _tool_describe_camera() -> ToolResult:
+    def _tool_describe_camera(focus: str = "general") -> ToolResult:
         if vision is None:
             return ToolResult(success=False, output="", error="Vision subsystem is not attached.")
         if not vision.camera_active:
             return ToolResult(
                 success=False,
                 output="",
-                error="Camera is currently turned OFF for privacy. Enable the camera first before inspecting visual input.",
+                error="The camera is currently turned off. Please enable it first so I can look.",
             )
-        obs = vision.capture_and_analyze()
+        obs = vision.capture_and_analyze(force_objects=True)
         if obs is None:
-            return ToolResult(success=False, output="", error="Unable to read a frame from the active webcam.")
-        summary = vision.describe_latest_observation()
+            return ToolResult(success=False, output="", error="I couldn't read a frame from the camera right now.")
+        summary = (
+            vision.describe_scene(focus=focus)
+            if hasattr(vision, "describe_scene")
+            else vision.describe_latest_observation()
+        )
         return ToolResult(
             success=True,
             verified=True,
             output=summary,
-            data={
-                "faces": len(obs.faces),
-                "hands": [h.gesture.value for h in obs.hands],
-                "objects": [o.label for o in obs.objects],
-            },
+            data={"focus": focus, "faces": len(obs.faces), "objects": [o.label for o in obs.objects]},
         )
 
     def _tool_list_hardware() -> ToolResult:
@@ -776,8 +776,17 @@ def build_default_registry(
         ),
         ToolDefinition(
             name="describe_camera_view",
-            description="Inspect the local webcam (only when already enabled by the user) and report detected faces, gestures, and objects.",
-            parameters_schema={"type": "object", "properties": {}, "required": []},
+            description="Look through the local webcam (only when already enabled) and describe what is visible in natural language without technical scores. Set focus to 'general', 'held_object', or 'expression'.",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "focus": {
+                        "type": "string",
+                        "description": "'general' (scene), 'held_object' (object in hand), or 'expression' (visible facial cues).",
+                    },
+                },
+                "required": [],
+            },
             permission=PermissionLevel.READ_ONLY,
             handler=_tool_describe_camera,
         ),

@@ -130,6 +130,30 @@ def select_capture_samplerate(device_index: int | None, preferred_sr: int = 1600
         return preferred_sr
 
 
+def select_output_samplerate(device_index: int | None, preferred_sr: int = 48000) -> int:
+    """Negotiate a native, glitch-free output sample rate for the chosen speaker endpoint."""
+    try:
+        import sounddevice as sd
+
+        dev = sd.query_devices(device=device_index, kind="output")
+        default_sr = int(round(float(dev.get("default_samplerate", preferred_sr))))
+        candidates = [default_sr, preferred_sr, 48000, 44100, 24000, 22050]
+        seen: set[int] = set()
+        for sr in candidates:
+            if sr in seen or sr <= 0:
+                continue
+            seen.add(sr)
+            try:
+                sd.check_output_settings(device=device_index, channels=1, dtype="float32", samplerate=sr)
+                return sr
+            except Exception:  # noqa: BLE001
+                continue
+        return default_sr or preferred_sr
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not query output samplerate for device %s: %s", device_index, exc)
+        return preferred_sr
+
+
 def resample_audio(samples: np.ndarray, orig_sr: int, target_sr: int = 16000) -> np.ndarray:
     """Resample mono float32 audio cleanly to target_sr."""
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)

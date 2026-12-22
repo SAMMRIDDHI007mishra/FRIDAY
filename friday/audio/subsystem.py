@@ -95,6 +95,8 @@ class VoiceSubsystem:
         self.current_level: float = 0.0
         self._processing: bool = False
         self._speaking_started_at: float = 0.0
+        self._speaking_ended_at: float = 0.0
+        self._was_speaking: bool = False
 
         self._stop_event = threading.Event()
         self._listener_thread: threading.Thread | None = None
@@ -141,8 +143,9 @@ class VoiceSubsystem:
             "input_device_index": self.config.input_device_index,
             "output_device_index": self.config.output_device_index,
             "voice_id": self.config.voice_id or "edge:en-US-AriaNeural",
+            "tts_backend": getattr(self.tts, "last_backend", "sapi5"),
             "stt_backend": getattr(self.stt, "name", self.stt.__class__.__name__),
-            "last_error": self.last_error,
+            "last_error": self.last_error or getattr(self.tts, "last_error", None),
             "last_transcript": self.last_transcript,
             "voices": voices,
         }
@@ -195,8 +198,10 @@ class VoiceSubsystem:
         """Immediately stop FRIDAY's current spoken response."""
         was_speaking = self.tts.is_speaking()
         self.tts.stop()
-        if was_speaking and self.event_bus is not None:
-            self.event_bus.publish("speech_interrupted", "voice", {})
+        if was_speaking:
+            self._speaking_ended_at = time.monotonic()
+            if self.event_bus is not None:
+                self.event_bus.publish("speech_interrupted", "voice", {})
 
     def speak_reply(self, text: str, blocking: bool = False) -> None:
         """Speak text aloud if spoken replies are enabled, tracking start time for barge-in guard."""
@@ -463,19 +468,25 @@ class VoiceSubsystem:
                         rms = self.vad.compute_rms(chunk)
                         self.current_level = rms
 
-                        # While FRIDAY is speaking, require a higher barge-in threshold to avoid speaker echo loops.
+                        # While FRIDAY is speaking (or right after), require higher threshold to prevent echo loops.
                         speaking_now = self.tts.is_speaking()
+                        if self._was_speaking and not speaking_now:
+                            self._speaking_ended_at = time.monotonic()
+                        self._was_speaking = speaking_now
+
                         if speaking_now:
-                            if time.monotonic() - self._speaking_started_at < 0.35:
+                            if time.monotonic() - self._speaking_started_at < 0.45:
                                 continue
-                            barge_in_thresh = max(self.vad.energy_threshold * 2.2, 0.035)
+                            barge_in_thresh = max(self.vad.energy_threshold * 2.5, 0.04)
                             is_speech = rms >= barge_in_thresh
+                        elif time.monotonic() - self._speaking_ended_at < 0.45:
+                            continue
                         else:
                             is_speech = rms >= self.vad.energy_threshold
 
                         if is_speech:
                             if speaking_now:
-                                self.tts.stop()
+                                self.interrupt_speech()
                             if not speech_buffer and pre_roll:
                                 speech_buffer.extend(pre_roll)
                             speech_buffer.append(chunk)

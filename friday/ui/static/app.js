@@ -1,18 +1,34 @@
 const chatLog = document.getElementById("chat-log");
+const welcomeMsg = document.getElementById("welcome-msg");
 const chatForm = document.getElementById("chat-form");
 const chatInput = document.getElementById("chat-input");
 const pttBtn = document.getElementById("ptt-btn");
+const micBar = document.getElementById("mic-bar");
+const micBarLabel = document.getElementById("mic-bar-label");
+const micLevelBar = document.getElementById("mic-level-bar");
 const lastIntent = document.getElementById("last-intent");
+const voiceHint = document.getElementById("voice-hint");
+const brainDot = document.getElementById("brain-dot");
 const brainBadge = document.getElementById("brain-badge");
 const voiceStateBadge = document.getElementById("voice-state-badge");
-const confirmBanner = document.getElementById("confirm-banner");
-const diagnosticsBox = document.getElementById("diagnostics-box");
-const alertsBox = document.getElementById("alerts-box");
-const proactiveToggle = document.getElementById("proactive-toggle");
-const cameraSelect = document.getElementById("camera-select");
 const cameraIndicator = document.getElementById("camera-indicator");
+const confirmBanner = document.getElementById("confirm-banner");
+
+const sbBrain = document.getElementById("sb-brain");
+const sbMemory = document.getElementById("sb-memory");
+const sbVoice = document.getElementById("sb-voice");
+const sbHardware = document.getElementById("sb-hardware");
+const sbPerf = document.getElementById("sb-perf");
+const sbBattery = document.getElementById("sb-battery");
+const alertsBox = document.getElementById("alerts-box");
+
+const cameraSelect = document.getElementById("camera-select");
 const visionPreview = document.getElementById("vision-preview");
+const camEmpty = document.getElementById("cam-empty");
 const visionNotes = document.getElementById("vision-notes");
+
+const diagnosticsBox = document.getElementById("diagnostics-box");
+const proactiveToggle = document.getElementById("proactive-toggle");
 const voiceBox = document.getElementById("voice-box");
 const voiceModeSelect = document.getElementById("voice-mode-select");
 const speakRepliesToggle = document.getElementById("speak-replies-toggle");
@@ -22,15 +38,18 @@ const voiceIdSelect = document.getElementById("voice-id-select");
 const voiceRate = document.getElementById("voice-rate");
 const voiceVol = document.getElementById("voice-vol");
 const voiceSens = document.getElementById("voice-sens");
-const micLevelBar = document.getElementById("mic-level-bar");
 const hardwareBox = document.getElementById("hardware-box");
 const serialPortSelect = document.getElementById("serial-port-select");
 const hwDeviceIdInput = document.getElementById("hw-device-id");
 const memoryList = document.getElementById("memory-list");
 const toolsList = document.getElementById("tools-list");
+const toolsSummary = document.getElementById("tools-summary");
 const tasksList = document.getElementById("tasks-list");
 const brainProviderSelect = document.getElementById("brain-provider-select");
 const brainModelInput = document.getElementById("brain-model-input");
+
+const settingsDrawer = document.getElementById("settings-drawer");
+const drawerBackdrop = document.getElementById("drawer-backdrop");
 
 let visionTimer = null;
 let lastEventSeq = 0;
@@ -38,47 +57,93 @@ let lastBusSeq = 0;
 let pttRecording = false;
 let voiceControlsHydrated = false;
 
+function hideWelcome() {
+  if (welcomeMsg) welcomeMsg.hidden = true;
+}
+
 function appendMessage(role, text, meta = "") {
+  hideWelcome();
   const div = document.createElement("div");
   div.className = `msg ${role === "user" ? "msg-user" : "msg-assistant"}`;
-  div.textContent = meta ? `${text}\n[${meta}]` : text;
+  div.appendChild(document.createTextNode(text));
+  if (meta) {
+    const m = document.createElement("span");
+    m.className = "msg-meta";
+    m.textContent = meta;
+    div.appendChild(m);
+  }
   chatLog.appendChild(div);
   chatLog.scrollTop = chatLog.scrollHeight;
+  return div;
 }
 
 async function fetchJson(url, options = {}) {
   const res = await fetch(url, options);
   const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
-  }
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
   return data;
 }
 
+// Tabs
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    const panel = document.getElementById(`tab-${btn.dataset.tab}`);
+    if (panel) panel.classList.add("active");
+  });
+});
+
+// Settings Drawer
+function setDrawer(open) {
+  settingsDrawer.hidden = !open;
+  drawerBackdrop.hidden = !open;
+}
+document.getElementById("settings-toggle-btn").addEventListener("click", () => setDrawer(true));
+document.getElementById("settings-close-btn").addEventListener("click", () => setDrawer(false));
+drawerBackdrop.addEventListener("click", () => setDrawer(false));
+
 function renderVoiceSummary(v) {
-  const stateLabel = String(v.state || "idle").toUpperCase();
-  voiceStateBadge.textContent = `Voice: ${stateLabel}`;
+  const st = String(v.state || "idle");
+  const labelMap = {
+    idle: "Idle",
+    listening: "Listening",
+    recording_ptt: "Recording",
+    processing: "Thinking",
+    speaking: "Speaking",
+    error: "Error",
+  };
+  const label = labelMap[st] || st;
+  voiceStateBadge.textContent = `Voice: ${label}`;
   voiceStateBadge.className =
-    v.state === "listening" || v.state === "recording_ptt"
-      ? "badge badge-live"
-      : v.state === "speaking" || v.state === "processing"
-      ? "badge badge-active"
-      : "badge";
+    st === "recording_ptt" || st === "error"
+      ? "pill pill-live"
+      : st === "listening" || st === "speaking" || st === "processing"
+      ? "pill pill-active"
+      : "pill";
+  sbVoice.textContent = `${label} (${v.tts_backend || "local"})`;
 
-  const pct = Math.min(100, Math.round((Number(v.current_level || 0) / 0.08) * 100));
-  micLevelBar.style.width = `${pct}%`;
-
-  const lines = [
-    `State: ${stateLabel} | Mode: ${v.mode} | STT: ${v.stt_backend || "unknown"}`,
-    `Mic Active: ${v.mic_active} | Speaking: ${v.is_speaking} | Level: ${v.current_level}`,
-  ];
-  if (v.last_transcript) lines.push(`Last Transcript: "${v.last_transcript}"`);
-  if (v.last_error) lines.push(`Audio Notice: ${v.last_error}`);
-  voiceBox.textContent = lines.join("\n");
+  const showMic = st === "listening" || st === "recording_ptt";
+  micBar.hidden = !showMic;
+  if (showMic) {
+    micBarLabel.textContent = st === "recording_ptt" ? "Recording… click Mic to send" : "Listening for voice…";
+    const pct = Math.min(100, Math.round((Number(v.current_level || 0) / 0.08) * 100));
+    micLevelBar.style.width = `${pct}%`;
+  }
 
   pttRecording = Boolean(v.ptt_active);
-  pttBtn.textContent = pttRecording ? "Stop & Send" : "Talk (Mic)";
-  pttBtn.className = pttRecording ? "btn btn-danger" : "btn btn-ptt";
+  pttBtn.textContent = pttRecording ? "Send" : "Mic";
+  pttBtn.className = pttRecording ? "btn btn-icon recording" : "btn btn-icon";
+
+  voiceHint.textContent = v.last_transcript ? `Heard: "${v.last_transcript}"` : "";
+
+  const lines = [
+    `State: ${label} | Mode: ${v.mode}`,
+    `STT: ${v.stt_backend || "auto"} | TTS: ${v.tts_backend || "sapi5"}`,
+  ];
+  if (v.last_error) lines.push(`Notice: ${v.last_error}`);
+  voiceBox.textContent = lines.join("\n");
 }
 
 function renderConfirmations(items) {
@@ -93,14 +158,14 @@ function renderConfirmations(items) {
     const card = document.createElement("div");
     card.className = "confirm-card";
 
-    const msg = document.createElement("div");
-    msg.textContent = `[PERMISSION REQUIRED] ${item.source.toUpperCase()} '${item.name}': ${item.description} | args=${JSON.stringify(item.arguments)}`;
+    const msg = document.createElement("span");
+    msg.textContent = `Permission required: ${item.name} — ${item.description}`;
 
     const btns = document.createElement("div");
-    btns.className = "controls-row";
+    btns.className = "btn-group";
 
     const allowBtn = document.createElement("button");
-    allowBtn.className = "btn btn-primary";
+    allowBtn.className = "btn btn-accent btn-xs";
     allowBtn.textContent = "Approve";
     allowBtn.addEventListener("click", async () => {
       await fetchJson(`/api/confirmations/${encodeURIComponent(item.req_id)}`, {
@@ -112,7 +177,7 @@ function renderConfirmations(items) {
     });
 
     const denyBtn = document.createElement("button");
-    denyBtn.className = "btn btn-danger";
+    denyBtn.className = "btn btn-danger btn-xs";
     denyBtn.textContent = "Deny";
     denyBtn.addEventListener("click", async () => {
       await fetchJson(`/api/confirmations/${encodeURIComponent(item.req_id)}`, {
@@ -135,33 +200,28 @@ async function pollEvents() {
   try {
     const data = await fetchJson(`/api/events?since=${lastEventSeq}&bus_since=${lastBusSeq}`);
     lastEventSeq = data.latest_seq;
-    if (typeof data.latest_bus_seq === "number") {
-      lastBusSeq = data.latest_bus_seq;
-    }
+    if (typeof data.latest_bus_seq === "number") lastBusSeq = data.latest_bus_seq;
+
     for (const ev of data.events) {
       const meta = ev.tools_used && ev.tools_used.length
-        ? `${ev.source} | tools: ${ev.tools_used.join(", ")}`
+        ? `${ev.source} · ${ev.tools_used.join(", ")}`
         : ev.source;
       appendMessage(ev.role, ev.text, meta);
       if (ev.role === "assistant" && ev.intent) {
-        lastIntent.textContent = `Intent: ${ev.intent} (${ev.provider || "rules"})`;
+        lastIntent.textContent = `${ev.intent} · ${ev.provider || "rules"}`;
         refreshTools();
         refreshMemories(document.getElementById("memory-query").value.trim());
       }
     }
     for (const sev of data.system_events || []) {
-      if (sev.event_type === "task_updated" || sev.event_type === "reminder_triggered") {
-        refreshTasks();
-      } else if (sev.event_type === "memory_updated") {
-        refreshMemories(document.getElementById("memory-query").value.trim());
-      } else if (sev.event_type === "brain_error" || sev.event_type === "brain_switched") {
-        refreshDiagnostics();
-      }
+      if (sev.event_type === "task_updated" || sev.event_type === "reminder_triggered") refreshTasks();
+      else if (sev.event_type === "memory_updated") refreshMemories(document.getElementById("memory-query").value.trim());
+      else if (sev.event_type === "brain_error" || sev.event_type === "brain_switched") refreshDiagnostics();
     }
     if (data.voice) renderVoiceSummary(data.voice);
     renderConfirmations(data.confirmations);
   } catch (_err) {
-    // Keep polling quietly
+    // quiet retry
   }
 }
 
@@ -169,32 +229,52 @@ async function refreshDiagnostics() {
   try {
     const data = await fetchJson("/api/diagnostics");
     const brain = data.brain || {};
-    const modelSuffix = data.brain_model ? ` (${data.brain_model})` : "";
+    const sys = data.system || {};
+
     if (data.brain_connected) {
-      brainBadge.textContent = `Brain: ${data.brain_provider}${modelSuffix} • Connected`;
-      brainBadge.className = "badge badge-active";
+      brainDot.className = "status-dot ok";
+      brainBadge.textContent = data.brain_model || data.brain_provider;
+      brainBadge.className = "pill pill-ok";
+      sbBrain.textContent = data.brain_model || data.brain_provider;
     } else if (brain.configured && data.brain_error) {
-      brainBadge.textContent = `Brain: ${data.brain_provider} FAILED (Fallback: rules)`;
-      brainBadge.className = "badge badge-live";
+      brainDot.className = "status-dot err";
+      brainBadge.textContent = `${data.brain_provider} fallback`;
+      brainBadge.className = "pill pill-live";
+      sbBrain.textContent = "Fallback";
     } else {
-      brainBadge.textContent = `Brain: ${data.brain_provider} (Offline Rules)`;
-      brainBadge.className = "badge";
+      brainDot.className = "status-dot";
+      brainBadge.textContent = "Offline rules";
+      brainBadge.className = "pill";
+      sbBrain.textContent = "Offline";
+    }
+
+    sbMemory.textContent = `${data.memory_count ?? 0} facts · ${data.episode_count ?? 0} turns`;
+    if (typeof sys.cpu_percent === "number") {
+      sbPerf.textContent = `${Math.round(sys.cpu_percent)}% · ${Math.round(sys.memory_percent)}%`;
+    }
+    if (sys.battery && typeof sys.battery.percent === "number") {
+      sbBattery.textContent = `${Math.round(sys.battery.percent)}%${sys.battery.power_plugged ? " ⚡" : ""}`;
+    } else {
+      sbBattery.textContent = "AC";
     }
 
     const lines = [
-      data.system_text,
-      `Brain: ${brain.provider || data.brain_provider} | Connected: ${Boolean(data.brain_connected)} | Model: ${data.brain_model || "none"}`,
-      `Context: ${data.conversation_turns ?? 0} turns | Memories: ${data.memory_count ?? 0} | Episodes: ${data.episode_count ?? 0}`,
-      `Tasks: ${data.pending_tasks_count ?? 0} pending (${data.overdue_tasks_count ?? 0} overdue) | Reminders: ${data.active_reminders_count ?? 0} active`,
+      `Provider: ${brain.provider || data.brain_provider} | Connected: ${Boolean(data.brain_connected)}`,
+      `Model: ${data.brain_model || "none"}`,
+      `Tasks: ${data.pending_tasks_count ?? 0} pending (${data.overdue_tasks_count ?? 0} overdue) | Reminders: ${data.active_reminders_count ?? 0}`,
     ];
-    if (brain.notice) lines.push(`Model Notice: ${brain.notice}`);
-    if (data.brain_error) lines.push(`Brain Error: ${data.brain_error}`);
+    if (brain.notice) lines.push(`Notice: ${brain.notice}`);
+    if (data.brain_error) lines.push(`Error: ${data.brain_error}`);
     diagnosticsBox.textContent = lines.join("\n");
 
-    proactiveToggle.checked = Boolean(data.proactive.enabled);
-    alertsBox.textContent = data.alerts.length
-      ? data.alerts.map((a) => `[${a.severity.toUpperCase()}] ${a.message}`).join("\n")
-      : "";
+    proactiveToggle.checked = Boolean(data.proactive && data.proactive.enabled);
+    if (data.alerts && data.alerts.length) {
+      alertsBox.hidden = false;
+      alertsBox.textContent = data.alerts.map((a) => a.message).join("\n");
+    } else {
+      alertsBox.hidden = true;
+      alertsBox.textContent = "";
+    }
   } catch (err) {
     diagnosticsBox.textContent = `Diagnostics unavailable: ${err.message}`;
   }
@@ -203,26 +283,30 @@ async function refreshDiagnostics() {
 async function refreshTools() {
   try {
     const data = await fetchJson("/api/tools");
+    toolsSummary.textContent = `${data.tools.length} tools · ${data.history.length} runs`;
     toolsList.innerHTML = "";
-    const recentTitle = document.createElement("div");
-    recentTitle.className = "subtle";
-    recentTitle.textContent = `Allowlisted tools: ${data.tools.length} | Recent executions: ${data.history.length}`;
-    toolsList.appendChild(recentTitle);
-
-    for (const rec of data.history.slice(0, 8)) {
-      const row = document.createElement("div");
-      row.className = "list-item";
-      row.textContent = `${rec.tool_name} (${rec.permission}) -> ${rec.success ? "OK" : "FAIL"} [${rec.duration_ms}ms]`;
-      toolsList.appendChild(row);
+    if (!data.history.length) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "No tool executions yet.";
+      toolsList.appendChild(empty);
+      return;
     }
-    for (const tool of data.tools) {
+    for (const rec of data.history.slice(0, 18)) {
       const row = document.createElement("div");
       row.className = "list-item";
-      row.textContent = `${tool.name} [${tool.permission}]`;
+      const txt = document.createElement("div");
+      txt.className = "list-item-text";
+      txt.textContent = rec.tool_name;
+      const sub = document.createElement("span");
+      sub.className = "list-item-sub";
+      sub.textContent = `${rec.success ? "Verified" : "Failed"} · ${Math.round(rec.duration_ms || 0)} ms`;
+      txt.appendChild(sub);
+      row.appendChild(txt);
       toolsList.appendChild(row);
     }
   } catch (err) {
-    toolsList.textContent = `Tools unavailable: ${err.message}`;
+    toolsList.textContent = err.message;
   }
 }
 
@@ -231,27 +315,138 @@ async function refreshMemories(query = "") {
     const data = await fetchJson(`/api/memory?q=${encodeURIComponent(query)}`);
     memoryList.innerHTML = "";
     if (!data.records.length) {
-      memoryList.textContent = "No matching memories.";
+      memoryList.innerHTML = '<div class="muted">No memories found.</div>';
       return;
     }
     for (const rec of data.records) {
       const row = document.createElement("div");
       row.className = "list-item";
-      const span = document.createElement("span");
-      span.textContent = `[${rec.category}] ${rec.key}: ${rec.value}`;
+      const txt = document.createElement("div");
+      txt.className = "list-item-text";
+      txt.textContent = rec.value;
+      const sub = document.createElement("span");
+      sub.className = "list-item-sub";
+      sub.textContent = `${rec.key} · ${rec.category}`;
+      txt.appendChild(sub);
       const delBtn = document.createElement("button");
-      delBtn.className = "btn btn-muted";
-      delBtn.textContent = "Delete";
+      delBtn.className = "btn btn-ghost btn-xs";
+      delBtn.textContent = "×";
+      delBtn.title = "Delete memory";
       delBtn.addEventListener("click", async () => {
         await fetchJson(`/api/memory/${encodeURIComponent(rec.key)}`, { method: "DELETE" });
         refreshMemories(query);
+        refreshDiagnostics();
       });
-      row.appendChild(span);
+      row.appendChild(txt);
       row.appendChild(delBtn);
       memoryList.appendChild(row);
     }
   } catch (err) {
-    memoryList.textContent = `Memory unavailable: ${err.message}`;
+    memoryList.textContent = err.message;
+  }
+}
+
+async function refreshEpisodes(query = "") {
+  try {
+    const data = await fetchJson(`/api/memory/episodes?q=${encodeURIComponent(query)}`);
+    memoryList.innerHTML = "";
+    if (!data.episodes.length) {
+      memoryList.innerHTML = '<div class="muted">No matching past chats.</div>';
+      return;
+    }
+    for (const ep of data.episodes) {
+      const row = document.createElement("div");
+      row.className = "list-item";
+      const txt = document.createElement("div");
+      txt.className = "list-item-text";
+      txt.textContent = ep.content;
+      const sub = document.createElement("span");
+      sub.className = "list-item-sub";
+      sub.textContent = `${ep.role} · ${ep.created_at.slice(0, 16).replace("T", " ")}`;
+      txt.appendChild(sub);
+      row.appendChild(txt);
+      memoryList.appendChild(row);
+    }
+  } catch (err) {
+    memoryList.textContent = err.message;
+  }
+}
+
+async function refreshTasks() {
+  try {
+    const [tData, rData] = await Promise.all([
+      fetchJson("/api/tasks?status=pending"),
+      fetchJson("/api/reminders?status=active"),
+    ]);
+    tasksList.innerHTML = "";
+    const tasks = tData.tasks || [];
+    const rems = rData.reminders || [];
+    if (!tasks.length && !rems.length) {
+      tasksList.innerHTML = '<div class="muted">All clear. No pending items.</div>';
+      return;
+    }
+    for (const t of tasks) {
+      const row = document.createElement("div");
+      row.className = "list-item";
+      const txt = document.createElement("div");
+      txt.className = "list-item-text";
+      txt.textContent = t.title;
+      const sub = document.createElement("span");
+      sub.className = "list-item-sub";
+      const due = t.due_at ? t.due_at.slice(0, 16).replace("T", " ") : "no due date";
+      sub.textContent = `${t.priority} · ${due}`;
+      txt.appendChild(sub);
+      const doneBtn = document.createElement("button");
+      doneBtn.className = "btn btn-accent btn-xs";
+      doneBtn.textContent = "Done";
+      doneBtn.addEventListener("click", async () => {
+        await fetchJson(`/api/tasks/${t.id}/complete`, { method: "POST" });
+        refreshTasks();
+        refreshDiagnostics();
+      });
+      row.appendChild(txt);
+      row.appendChild(doneBtn);
+      tasksList.appendChild(row);
+    }
+    for (const r of rems) {
+      const row = document.createElement("div");
+      row.className = "list-item";
+      const txt = document.createElement("div");
+      txt.className = "list-item-text";
+      txt.textContent = r.message;
+      const sub = document.createElement("span");
+      sub.className = "list-item-sub";
+      sub.textContent = `Reminder · ${r.remind_at.slice(0, 16).replace("T", " ")}`;
+      txt.appendChild(sub);
+      const acts = document.createElement("div");
+      acts.className = "item-actions";
+      const snzBtn = document.createElement("button");
+      snzBtn.className = "btn btn-ghost btn-xs";
+      snzBtn.textContent = "+30m";
+      snzBtn.addEventListener("click", async () => {
+        await fetchJson(`/api/reminders/${r.id}/snooze`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ minutes: 30 }),
+        });
+        refreshTasks();
+      });
+      const disBtn = document.createElement("button");
+      disBtn.className = "btn btn-ghost btn-xs";
+      disBtn.textContent = "×";
+      disBtn.addEventListener("click", async () => {
+        await fetchJson(`/api/reminders/${r.id}/dismiss`, { method: "POST" });
+        refreshTasks();
+        refreshDiagnostics();
+      });
+      acts.appendChild(snzBtn);
+      acts.appendChild(disBtn);
+      row.appendChild(txt);
+      row.appendChild(acts);
+      tasksList.appendChild(row);
+    }
+  } catch (err) {
+    tasksList.textContent = err.message;
   }
 }
 
@@ -259,7 +454,6 @@ async function refreshVoiceAndHardware() {
   try {
     const v = await fetchJson("/api/voice/status");
     renderVoiceSummary(v);
-
     if (!voiceControlsHydrated) {
       voiceControlsHydrated = true;
       voiceModeSelect.value = v.mode || "off";
@@ -275,20 +469,18 @@ async function refreshVoiceAndHardware() {
       for (const d of v.input_devices || []) {
         const opt = document.createElement("option");
         opt.value = String(d.index);
-        opt.textContent = `[${d.index}] ${d.name} (${d.hostapi})`;
+        opt.textContent = `${d.name} (${d.hostapi})`;
         if (v.input_device_index === d.index) opt.selected = true;
         micDeviceSelect.appendChild(opt);
       }
-
       spkDeviceSelect.innerHTML = '<option value="">System Default Speaker</option>';
       for (const d of v.output_devices || []) {
         const opt = document.createElement("option");
         opt.value = String(d.index);
-        opt.textContent = `[${d.index}] ${d.name} (${d.hostapi})`;
+        opt.textContent = `${d.name} (${d.hostapi})`;
         if (v.output_device_index === d.index) opt.selected = true;
         spkDeviceSelect.appendChild(opt);
       }
-
       voiceIdSelect.innerHTML = "";
       for (const vo of v.voices || []) {
         const opt = document.createElement("option");
@@ -299,7 +491,7 @@ async function refreshVoiceAndHardware() {
       }
     }
   } catch (err) {
-    voiceBox.textContent = `Voice status unavailable: ${err.message}`;
+    voiceBox.textContent = err.message;
   }
 
   try {
@@ -309,22 +501,29 @@ async function refreshVoiceAndHardware() {
     if (!hw.serial_ports.length) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "No serial ports detected";
+      opt.textContent = "No serial ports";
       serialPortSelect.appendChild(opt);
     } else {
       for (const p of hw.serial_ports) {
         const opt = document.createElement("option");
         opt.value = p.device;
-        opt.textContent = `${p.device} (${p.description})`;
+        opt.textContent = p.device;
         if (p.device === prevPort) opt.selected = true;
         serialPortSelect.appendChild(opt);
       }
     }
-    const devLines = hw.devices.map((d) => `- ${d.device_id} (${d.platform}@${d.endpoint}): ${d.connected ? "ONLINE" : "OFFLINE"}`);
-    const portNames = hw.serial_ports.map((p) => p.device).join(", ") || "none detected";
-    hardwareBox.textContent = `ESTOP Latched: ${hw.estop_active}\nSerial Ports: ${portNames}\nConnected Devices:\n${devLines.join("\n") || "(none)"}`;
+    sbHardware.textContent = hw.estop_active
+      ? "ESTOP"
+      : hw.devices.length
+      ? `${hw.devices.length} connected`
+      : "None";
+    const lines = [
+      `ESTOP: ${hw.estop_active ? "ACTIVE" : "Clear"}`,
+      `Devices: ${hw.devices.map((d) => d.device_id).join(", ") || "none"}`,
+    ];
+    hardwareBox.textContent = lines.join("\n");
   } catch (err) {
-    hardwareBox.textContent = `Hardware status unavailable: ${err.message}`;
+    hardwareBox.textContent = err.message;
   }
 }
 
@@ -340,25 +539,28 @@ async function refreshVisionStatus(probe = false) {
       cameraSelect.appendChild(opt);
     }
   }
-  cameraIndicator.textContent = status.indicator_text;
-  cameraIndicator.className = status.camera_active ? "badge badge-live" : "badge";
+  cameraIndicator.textContent = status.camera_active ? "Camera live" : "Camera off";
+  cameraIndicator.className = status.camera_active ? "pill pill-live" : "pill pill-subtle";
   visionNotes.textContent = status.camera_active
-    ? `${status.last_summary}\nBackends: ${status.backends.join(" | ")}`
-    : `Camera is off for privacy. Backends ready: ${status.backends.join(" | ")}`;
+    ? status.last_summary
+    : "Enable the camera to analyze objects or expressions locally.";
+
   if (status.camera_active) {
     visionPreview.hidden = false;
+    camEmpty.hidden = true;
     visionPreview.src = `/api/vision/frame.jpg?t=${Date.now()}`;
     if (!visionTimer) {
       visionTimer = setInterval(async () => {
         visionPreview.src = `/api/vision/frame.jpg?t=${Date.now()}`;
         try {
           const s = await fetchJson("/api/vision/status");
-          visionNotes.textContent = `${s.last_summary}\nBackends: ${s.backends.join(" | ")}`;
+          visionNotes.textContent = s.last_summary;
         } catch (_e) {}
-      }, 650);
+      }, 750);
     }
   } else {
     visionPreview.hidden = true;
+    camEmpty.hidden = false;
     if (visionTimer) {
       clearInterval(visionTimer);
       visionTimer = null;
@@ -384,103 +586,14 @@ async function pushVoiceConfig() {
   renderVoiceSummary(status);
 }
 
-async function refreshTasks() {
-  if (!tasksList) return;
-  try {
-    const [tData, rData] = await Promise.all([
-      fetchJson("/api/tasks?status=pending"),
-      fetchJson("/api/reminders?status=active"),
-    ]);
-    tasksList.innerHTML = "";
-    const hasItems = (tData.tasks && tData.tasks.length) || (rData.reminders && rData.reminders.length);
-    if (!hasItems) {
-      tasksList.textContent = "No pending tasks or active reminders.";
-      return;
-    }
-    for (const t of tData.tasks || []) {
-      const row = document.createElement("div");
-      row.className = "list-item";
-      const dueStr = t.due_at ? ` | due ${t.due_at.slice(0, 16).replace("T", " ")} UTC` : "";
-      const span = document.createElement("span");
-      span.textContent = `[TASK #${t.id} ${t.priority}] ${t.title}${dueStr}`;
-      const doneBtn = document.createElement("button");
-      doneBtn.className = "btn btn-primary";
-      doneBtn.textContent = "Done";
-      doneBtn.addEventListener("click", async () => {
-        await fetchJson(`/api/tasks/${t.id}/complete`, { method: "POST" });
-        refreshTasks();
-        refreshDiagnostics();
-      });
-      row.appendChild(span);
-      row.appendChild(doneBtn);
-      tasksList.appendChild(row);
-    }
-    for (const r of rData.reminders || []) {
-      const row = document.createElement("div");
-      row.className = "list-item";
-      const span = document.createElement("span");
-      span.textContent = `[REM #${r.id}] ${r.message} (${r.remind_at.slice(0, 16).replace("T", " ")} UTC)`;
-      const btns = document.createElement("div");
-      const snzBtn = document.createElement("button");
-      snzBtn.className = "btn btn-muted";
-      snzBtn.textContent = "+30m";
-      snzBtn.addEventListener("click", async () => {
-        await fetchJson(`/api/reminders/${r.id}/snooze`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ minutes: 30 }),
-        });
-        refreshTasks();
-      });
-      const disBtn = document.createElement("button");
-      disBtn.className = "btn btn-muted";
-      disBtn.textContent = "Dismiss";
-      disBtn.addEventListener("click", async () => {
-        await fetchJson(`/api/reminders/${r.id}/dismiss`, { method: "POST" });
-        refreshTasks();
-        refreshDiagnostics();
-      });
-      btns.appendChild(snzBtn);
-      btns.appendChild(disBtn);
-      row.appendChild(span);
-      row.appendChild(btns);
-      tasksList.appendChild(row);
-    }
-  } catch (err) {
-    tasksList.textContent = `Tasks unavailable: ${err.message}`;
-  }
-}
-
-async function refreshEpisodes(query = "") {
-  try {
-    const data = await fetchJson(`/api/memory/episodes?q=${encodeURIComponent(query)}`);
-    memoryList.innerHTML = "";
-    if (!data.episodes.length) {
-      memoryList.textContent = "No matching past conversations.";
-      return;
-    }
-    for (const ep of data.episodes) {
-      const row = document.createElement("div");
-      row.className = "list-item";
-      row.textContent = `[${ep.created_at.slice(0, 16).replace("T", " ")} ${ep.role}] ${ep.content}`;
-      memoryList.appendChild(row);
-    }
-  } catch (err) {
-    memoryList.textContent = `Episodes unavailable: ${err.message}`;
-  }
-}
-
+// Chat Streaming
 chatForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const msg = chatInput.value.trim();
   if (!msg) return;
   appendMessage("user", msg);
   chatInput.value = "";
-  const streamDiv = document.createElement("div");
-  streamDiv.className = "msg msg-assistant";
-  streamDiv.textContent = "...";
-  chatLog.appendChild(streamDiv);
-  chatLog.scrollTop = chatLog.scrollHeight;
+  const streamDiv = appendMessage("assistant", "…");
   let streamed = "";
   try {
     const res = await fetch("/api/chat/stream", {
@@ -488,9 +601,7 @@ chatForm.addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: msg }),
     });
-    if (!res.ok || !res.body) {
-      throw new Error(`Request failed (${res.status})`);
-    }
+    if (!res.ok || !res.body) throw new Error(`Request failed (${res.status})`);
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -508,10 +619,15 @@ chatForm.addEventListener("submit", async (e) => {
           streamDiv.textContent = streamed;
           chatLog.scrollTop = chatLog.scrollHeight;
         } else if (payload.type === "done") {
-          const tools = payload.tools_used && payload.tools_used.length ? `\n[tools: ${payload.tools_used.join(", ")}]` : "";
-          const modelLabel = payload.model ? ` / ${payload.model}` : "";
-          streamDiv.textContent = `${payload.text}${tools}`;
-          lastIntent.textContent = `Intent: ${payload.intent} (${payload.provider}${modelLabel})`;
+          streamDiv.innerHTML = "";
+          streamDiv.appendChild(document.createTextNode(payload.text));
+          if (payload.tools_used && payload.tools_used.length) {
+            const m = document.createElement("span");
+            m.className = "msg-meta";
+            m.textContent = payload.tools_used.join(" · ");
+            streamDiv.appendChild(m);
+          }
+          lastIntent.textContent = `${payload.intent} · ${payload.model || payload.provider}`;
         }
       }
     }
@@ -524,6 +640,7 @@ chatForm.addEventListener("submit", async (e) => {
   }
 });
 
+// Voice Controls
 pttBtn.addEventListener("click", async () => {
   try {
     if (!pttRecording) {
@@ -532,10 +649,10 @@ pttBtn.addEventListener("click", async () => {
       renderVoiceSummary(s);
     } else {
       pttBtn.disabled = true;
-      pttBtn.textContent = "Transcribing...";
+      pttBtn.textContent = "…";
       const res = await fetchJson("/api/voice/ptt/stop", { method: "POST" });
       if (!res.transcript) {
-        appendMessage("assistant", "No speech detected. Try speaking clearly closer to the microphone.");
+        appendMessage("assistant", "I didn't hear speech clearly. Try again closer to the mic.");
       }
       if (res.voice) renderVoiceSummary(res.voice);
       await pollEvents();
@@ -556,29 +673,26 @@ voiceModeSelect.addEventListener("change", async () => {
     });
     renderVoiceSummary(status);
   } catch (err) {
-    voiceBox.textContent = `Voice mode error: ${err.message}`;
+    voiceBox.textContent = err.message;
   }
 });
 
-[speakRepliesToggle, micDeviceSelect, spkDeviceSelect, voiceIdSelect].forEach((el) => {
-  el.addEventListener("change", pushVoiceConfig);
-});
-
-voiceRate.addEventListener("input", () => {
-  document.getElementById("rate-val").textContent = voiceRate.value;
-});
+[speakRepliesToggle, micDeviceSelect, spkDeviceSelect, voiceIdSelect].forEach((el) =>
+  el.addEventListener("change", pushVoiceConfig)
+);
+voiceRate.addEventListener("input", () => { document.getElementById("rate-val").textContent = voiceRate.value; });
 voiceRate.addEventListener("change", pushVoiceConfig);
-
-voiceVol.addEventListener("input", () => {
-  document.getElementById("vol-val").textContent = `${voiceVol.value}%`;
-});
+voiceVol.addEventListener("input", () => { document.getElementById("vol-val").textContent = `${voiceVol.value}%`; });
 voiceVol.addEventListener("change", pushVoiceConfig);
-
-voiceSens.addEventListener("input", () => {
-  document.getElementById("sens-val").textContent = voiceSens.value;
-});
+voiceSens.addEventListener("input", () => { document.getElementById("sens-val").textContent = voiceSens.value; });
 voiceSens.addEventListener("change", pushVoiceConfig);
 
+document.getElementById("voice-interrupt-btn").addEventListener("click", async () => {
+  await fetchJson("/api/voice/interrupt", { method: "POST" });
+  pollEvents();
+});
+
+// Camera Controls
 document.getElementById("cam-start-btn").addEventListener("click", async () => {
   try {
     await fetchJson("/api/vision/start", {
@@ -591,45 +705,41 @@ document.getElementById("cam-start-btn").addEventListener("click", async () => {
     visionNotes.textContent = err.message;
   }
 });
-
 document.getElementById("cam-stop-btn").addEventListener("click", async () => {
   await fetchJson("/api/vision/stop", { method: "POST" });
   await refreshVisionStatus(false);
 });
-
-document.getElementById("cam-describe-btn").addEventListener("click", async () => {
+async function describeVision(focus) {
   try {
-    await fetchJson("/api/vision/describe", { method: "POST" });
+    await fetchJson("/api/vision/describe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ focus }),
+    });
     await pollEvents();
   } catch (err) {
     visionNotes.textContent = err.message;
   }
-});
+}
+document.getElementById("cam-describe-btn").addEventListener("click", () => describeVision("general"));
+document.getElementById("cam-held-btn").addEventListener("click", () => describeVision("held_object"));
+document.getElementById("cam-expr-btn").addEventListener("click", () => describeVision("expression"));
 
-document.getElementById("voice-interrupt-btn").addEventListener("click", async () => {
-  await fetchJson("/api/voice/interrupt", { method: "POST" });
-  pollEvents();
-});
-
+// Hardware & ESTOP
 document.getElementById("estop-btn").addEventListener("click", async () => {
   await fetchJson("/api/hardware/estop", { method: "POST" });
   refreshVoiceAndHardware();
   refreshDiagnostics();
 });
-
 document.getElementById("estop-clear-btn").addEventListener("click", async () => {
   await fetchJson("/api/hardware/estop/clear", { method: "POST" });
   refreshVoiceAndHardware();
   refreshDiagnostics();
 });
-
 document.getElementById("hw-connect-btn").addEventListener("click", async () => {
   const port = serialPortSelect.value;
   const deviceId = hwDeviceIdInput.value.trim() || "desk_node";
-  if (!port) {
-    hardwareBox.textContent = "No serial port selected.";
-    return;
-  }
+  if (!port) { hardwareBox.textContent = "No serial port selected."; return; }
   try {
     await fetchJson("/api/hardware/connect", {
       method: "POST",
@@ -638,10 +748,9 @@ document.getElementById("hw-connect-btn").addEventListener("click", async () => 
     });
     refreshVoiceAndHardware();
   } catch (err) {
-    hardwareBox.textContent = `Connect failed: ${err.message}`;
+    hardwareBox.textContent = err.message;
   }
 });
-
 async function sendHwCmd(command, params = {}) {
   const deviceId = hwDeviceIdInput.value.trim() || "desk_node";
   try {
@@ -650,17 +759,17 @@ async function sendHwCmd(command, params = {}) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ device_id: deviceId, command, params }),
     });
-    hardwareBox.textContent = `Reply (${command}): ${res.raw_reply || JSON.stringify(res.data)}`;
+    hardwareBox.textContent = res.raw_reply || JSON.stringify(res.data);
   } catch (err) {
-    hardwareBox.textContent = `Hardware error (${command}): ${err.message}`;
+    hardwareBox.textContent = err.message;
   }
 }
-
 document.getElementById("hw-ping-btn").addEventListener("click", () => sendHwCmd("PING"));
 document.getElementById("hw-temp-btn").addEventListener("click", () => sendHwCmd("READ_TEMP"));
 document.getElementById("hw-led-on-btn").addEventListener("click", () => sendHwCmd("SET_LED", { state: "ON" }));
 document.getElementById("hw-led-off-btn").addEventListener("click", () => sendHwCmd("SET_LED", { state: "OFF" }));
 
+// Brain & Proactive
 proactiveToggle.addEventListener("change", async () => {
   await fetchJson("/api/proactive/toggle", {
     method: "POST",
@@ -669,45 +778,6 @@ proactiveToggle.addEventListener("change", async () => {
   });
   refreshDiagnostics();
 });
-
-document.getElementById("memory-search-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  refreshMemories(document.getElementById("memory-query").value.trim());
-});
-
-document.getElementById("memory-add-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const key = document.getElementById("mem-key").value.trim();
-  const value = document.getElementById("mem-value").value.trim();
-  const category = document.getElementById("mem-category").value;
-  try {
-    await fetchJson("/api/memory", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key, value, category }),
-    });
-    document.getElementById("mem-key").value = "";
-    document.getElementById("mem-value").value = "";
-    refreshMemories(document.getElementById("memory-query").value.trim());
-  } catch (err) {
-    if (String(err.message).toLowerCase().includes("sensitive")) {
-      const ok = window.confirm(`${err.message}\n\nStore this sensitive memory anyway?`);
-      if (ok) {
-        await fetchJson("/api/memory", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ key, value, category, allow_sensitive: true }),
-        });
-        document.getElementById("mem-key").value = "";
-        document.getElementById("mem-value").value = "";
-        refreshMemories(document.getElementById("memory-query").value.trim());
-      }
-    } else {
-      appendMessage("assistant", `Memory error: ${err.message}`);
-    }
-  }
-});
-
 document.getElementById("brain-switch-btn").addEventListener("click", async () => {
   try {
     await fetchJson("/api/brain/switch", {
@@ -720,10 +790,11 @@ document.getElementById("brain-switch-btn").addEventListener("click", async () =
     });
     refreshDiagnostics();
   } catch (err) {
-    appendMessage("assistant", `Brain switch error: ${err.message}`);
+    appendMessage("assistant", `Provider error: ${err.message}`);
   }
 });
 
+// Tasks & Reminders
 document.getElementById("task-add-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const title = document.getElementById("task-title").value.trim();
@@ -743,7 +814,6 @@ document.getElementById("task-add-form").addEventListener("submit", async (e) =>
     appendMessage("assistant", `Task error: ${err.message}`);
   }
 });
-
 document.getElementById("reminder-add-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const message = document.getElementById("rem-msg").value.trim();
@@ -762,27 +832,60 @@ document.getElementById("reminder-add-form").addEventListener("submit", async (e
     appendMessage("assistant", `Reminder error: ${err.message}`);
   }
 });
-
 document.getElementById("daily-summary-btn").addEventListener("click", async () => {
-  try {
-    const data = await fetchJson("/api/summary/daily");
-    appendMessage("assistant", data.summary_text, "daily summary");
-  } catch (err) {
-    appendMessage("assistant", `Summary error: ${err.message}`);
-  }
+  const data = await fetchJson("/api/summary/daily");
+  appendMessage("assistant", data.summary_text, "summary");
 });
 
+// Memory
+document.getElementById("memory-search-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  refreshMemories(document.getElementById("memory-query").value.trim());
+});
 document.getElementById("episodes-btn").addEventListener("click", () => {
   refreshEpisodes(document.getElementById("memory-query").value.trim());
 });
-
 document.getElementById("mem-consolidate-btn").addEventListener("click", async () => {
   const res = await fetchJson("/api/memory/consolidate", { method: "POST" });
-  appendMessage("assistant", `Memory consolidated: scanned ${res.scanned}, removed ${res.removed_duplicates} duplicate(s), ${res.remaining} remaining.`);
+  appendMessage("assistant", `Consolidated memory: removed ${res.removed_duplicates} duplicate(s).`);
   refreshMemories(document.getElementById("memory-query").value.trim());
   refreshDiagnostics();
 });
+document.getElementById("memory-add-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const key = document.getElementById("mem-key").value.trim();
+  const value = document.getElementById("mem-value").value.trim();
+  const category = document.getElementById("mem-category").value;
+  try {
+    await fetchJson("/api/memory", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key, value, category }),
+    });
+    document.getElementById("mem-key").value = "";
+    document.getElementById("mem-value").value = "";
+    refreshMemories(document.getElementById("memory-query").value.trim());
+    refreshDiagnostics();
+  } catch (err) {
+    if (String(err.message).toLowerCase().includes("sensitive")) {
+      if (window.confirm(`${err.message}\n\nStore this sensitive memory anyway?`)) {
+        await fetchJson("/api/memory", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key, value, category, allow_sensitive: true }),
+        });
+        document.getElementById("mem-key").value = "";
+        document.getElementById("mem-value").value = "";
+        refreshMemories(document.getElementById("memory-query").value.trim());
+        refreshDiagnostics();
+      }
+    } else {
+      appendMessage("assistant", `Memory error: ${err.message}`);
+    }
+  }
+});
 
+// Boot
 refreshDiagnostics();
 refreshTools();
 refreshTasks();
@@ -790,5 +893,5 @@ refreshMemories();
 refreshVoiceAndHardware();
 refreshVisionStatus(true);
 pollEvents();
-setInterval(pollEvents, 450);
+setInterval(pollEvents, 500);
 setInterval(refreshDiagnostics, 5000);

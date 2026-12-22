@@ -1,39 +1,72 @@
-"""Text-to-Speech (TTS) backends with natural phrasing, device selection, and instant interruption."""
+"""Text-to-Speech (TTS) engine with stable single-worker playback, clean resampling, and instant barge-in."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import queue
 import re
 import subprocess
 import threading
+import time
 from abc import ABC, abstractmethod
 
 import numpy as np
 
+from friday.audio.devices import resample_audio, select_output_samplerate
+
 logger = logging.getLogger(__name__)
+
+_EDGE_RETRY_COOLDOWN_S = 300.0  # Avoid stalling every utterance when Edge endpoint is unreachable
 
 
 def sanitize_speech_text(text: str) -> str:
-    """Clean markdown, code syntax, and symbols so TTS sounds natural and conversational."""
+    """Clean markdown, code syntax, symbols, and raw stats so TTS sounds natural and conversational."""
     cleaned = text.strip()
     if not cleaned:
         return ""
-    # Strip fenced code blocks down to a short spoken note
     cleaned = re.sub(r"```[\s\S]*?```", " code snippet omitted. ", cleaned)
-    # Remove markdown links [label](url) -> label
     cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
-    # Remove bare URLs
-    cleaned = re.sub(r"https?://\S+", "web link", cleaned)
-    # Strip markdown headings, bold/italic markers, inline backticks, bullets
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
     cleaned = re.sub(r"^#+\s*", "", cleaned, flags=re.MULTILINE)
     cleaned = re.sub(r"^\s*[-*•]\s+", "", cleaned, flags=re.MULTILINE)
-    cleaned = cleaned.replace("`", "").replace("**", "").replace("__", "")
+    cleaned = cleaned.replace("`", "").replace("**", "").replace("__", "").replace("*", "")
     cleaned = cleaned.replace("->", " to ").replace("=>", " leads to ")
-    # Collapse excessive whitespace/newlines into natural pauses
+    cleaned = re.sub(r"\s*\|+\s*", ", ", cleaned)
     cleaned = re.sub(r"\n+", ". ", cleaned)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
+    cleaned = re.sub(r",\s*,+", ", ", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
-    return cleaned.strip()
+    return cleaned.strip(" .,")
+
+
+def _normalize_and_envelope(samples: np.ndarray, sample_rate: int, volume: float) -> np.ndarray:
+    """Apply consistent RMS loudness normalization, soft limiting, and 10ms fade-in/out to prevent clicks."""
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return arr
+
+    # Remove DC offset
+    arr = arr - float(np.mean(arr))
+    rms = float(np.sqrt(np.mean(np.square(arr))))
+    if rms > 1e-4:
+        # Target consistent conversational RMS (~0.14) without boosting quiet noise excessively
+        gain = min(2.2, 0.14 / rms)
+        arr = arr * gain
+
+    # Apply user volume and gentle soft limiter (prevents clipping/distortion)
+    arr = arr * max(0.0, min(float(volume), 1.0))
+    peak = float(np.max(np.abs(arr)))
+    if peak > 0.88:
+        arr = np.tanh(arr / 0.88) * 0.88
+
+    # Smooth 10ms cosine fade-in / fade-out removes start/stop pops
+    fade_len = min(int(sample_rate * 0.01), arr.size // 4)
+    if fade_len > 1:
+        fade = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+        arr[:fade_len] *= fade
+        arr[-fade_len:] *= fade[::-1]
+    return arr.astype(np.float32, copy=False)
 
 
 class TTSBackend(ABC):
@@ -61,7 +94,7 @@ class TTSBackend(ABC):
 
 
 class UnifiedWindowsTTS(TTSBackend):
-    """Natural Edge-TTS (with offline Windows SAPI5 fallback) played via sounddevice for instant barge-in."""
+    """Thread-safe single-worker TTS (Edge-TTS with circuit-breaker + offline Windows SAPI5)."""
 
     EDGE_VOICES: tuple[dict[str, str], ...] = (
         {"id": "edge:en-US-AriaNeural", "name": "FRIDAY Neural (Aria - US English)"},
@@ -80,11 +113,45 @@ class UnifiedWindowsTTS(TTSBackend):
         self._voice_id = voice_id or "edge:en-US-AriaNeural"
         self._volume = max(0.0, min(float(volume), 1.0))
         self._output_device_index = output_device_index
+
+        self._lock = threading.Lock()
         self._speaking = threading.Event()
         self._interrupt = threading.Event()
-        self._play_lock = threading.Lock()
         self._generation = 0
-        self._thread: threading.Thread | None = None
+        self._active_stream = None
+
+        # Circuit breaker for Edge-TTS so offline/blocked networks never stall every utterance
+        self._edge_disabled_until: float = 0.0
+        self._last_error: str | None = None
+        self._last_backend: str = "sapi5"
+
+        # Single serialized playback worker prevents overlapping speech and COM thread churn
+        self._queue: queue.Queue[tuple[int, str]] = queue.Queue(maxsize=4)
+        self._worker_started = False
+        self._worker_thread: threading.Thread | None = None
+        self._shutdown = False
+
+        # Cache available SAPI voices once cleanly
+        self._sapi_voices_cache: list[dict[str, str]] | None = None
+
+    def _ensure_worker(self) -> None:
+        with self._lock:
+            if not self._worker_started and not self._shutdown:
+                self._worker_started = True
+                self._worker_thread = threading.Thread(
+                    target=self._worker_loop,
+                    name="friday-tts-worker",
+                    daemon=True,
+                )
+                self._worker_thread.start()
+
+    @property
+    def last_backend(self) -> str:
+        return self._last_backend
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
 
     def is_speaking(self) -> bool:
         return self._speaking.is_set()
@@ -93,7 +160,11 @@ class UnifiedWindowsTTS(TTSBackend):
         self._rate = max(80, min(int(words_per_minute), 350))
 
     def set_voice(self, voice_id: str) -> None:
-        self._voice_id = voice_id.strip() or "edge:en-US-AriaNeural"
+        new_voice = voice_id.strip() or "edge:en-US-AriaNeural"
+        self._voice_id = new_voice
+        # Reset Edge circuit breaker if user explicitly re-selects a neural voice
+        if new_voice.startswith("edge:"):
+            self._edge_disabled_until = 0.0
 
     def set_volume(self, volume: float) -> None:
         self._volume = max(0.0, min(float(volume), 1.0))
@@ -102,33 +173,67 @@ class UnifiedWindowsTTS(TTSBackend):
         self._output_device_index = device_index
 
     def list_voices(self) -> list[dict[str, str]]:
-        """List available neural Edge voices and offline Windows SAPI voices."""
-        voices = list(self.EDGE_VOICES)
-        try:
-            import pythoncom
-            import win32com.client
-
-            pythoncom.CoInitialize()
+        """List available neural Edge voices and cached offline Windows SAPI5 voices."""
+        if self._sapi_voices_cache is None:
+            sapi_list: list[dict[str, str]] = []
             try:
-                sp = win32com.client.Dispatch("SAPI.SpVoice")
-                for token in sp.GetVoices():
-                    voices.append(
-                        {
-                            "id": f"sapi:{token.Id}",
-                            "name": f"Offline SAPI: {token.GetDescription()}",
-                        }
-                    )
-            finally:
-                pythoncom.CoUninitialize()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not enumerate SAPI voices: %s", exc)
-        return voices
+                import pythoncom
+                import win32com.client
+
+                pythoncom.CoInitialize()
+                sp = None
+                voices_col = None
+                try:
+                    sp = win32com.client.Dispatch("SAPI.SpVoice")
+                    voices_col = sp.GetVoices()
+                    for idx in range(voices_col.Count):
+                        token = voices_col.Item(idx)
+                        sapi_list.append(
+                            {
+                                "id": f"sapi:{token.Id}",
+                                "name": f"Offline SAPI: {token.GetDescription()}",
+                            }
+                        )
+                        del token
+                finally:
+                    del voices_col
+                    del sp
+                    pythoncom.CoUninitialize()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Could not enumerate SAPI voices: %s", exc)
+            self._sapi_voices_cache = sapi_list
+        return list(self.EDGE_VOICES) + list(self._sapi_voices_cache)
+
+    def _preferred_sapi_token_id(self) -> str | None:
+        """Prefer Microsoft Zira (natural female English) when available as SAPI fallback."""
+        voices = [v for v in self.list_voices() if v["id"].startswith("sapi:")]
+        for v in voices:
+            if "zira" in v["name"].lower():
+                return v["id"][len("sapi:") :]
+        return voices[0]["id"][len("sapi:") :] if voices else None
 
     def stop(self) -> None:
-        """Abort active playback immediately (<50ms)."""
-        self._generation += 1
-        self._interrupt.set()
+        """Abort queued and active playback cleanly and immediately."""
+        with self._lock:
+            self._generation += 1
+            self._interrupt.set()
+            stream = self._active_stream
+            # Drain any pending utterances so stale text never replays
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+        if stream is not None:
+            try:
+                stream.abort()
+            except Exception:  # noqa: BLE001
+                pass
         self._speaking.clear()
+
+    def shutdown(self) -> None:
+        self._shutdown = True
+        self.stop()
 
     def _edge_rate_string(self) -> str:
         pct = int(round(((self._rate - 185) / 185.0) * 100.0))
@@ -151,7 +256,14 @@ class UnifiedWindowsTTS(TTSBackend):
                     buf.extend(chunk["data"])
             return bytes(buf)
 
-        mp3_bytes = asyncio.run(_fetch())
+        # Fast reachability probe (1.0s) so unreachable Edge never stalls speech for 6s
+        import socket
+
+        with socket.create_connection(("speech.platform.bing.com", 443), timeout=1.2):
+            pass
+
+        # Fail fast if Edge endpoint stalls mid-stream
+        mp3_bytes = asyncio.run(asyncio.wait_for(_fetch(), timeout=4.5))
         if not mp3_bytes or self._interrupt.is_set():
             return np.zeros(0, dtype=np.float32), 24000
 
@@ -186,25 +298,45 @@ class UnifiedWindowsTTS(TTSBackend):
         import pythoncom
         import win32com.client
 
+        # Resolve preferred voice BEFORE CoInitialize so nested COM init/uninit never happens
+        target_id = sapi_token_id or self._preferred_sapi_token_id()
+
         pythoncom.CoInitialize()
+        voice = None
+        stream = None
+        fmt = None
+        voices_col = None
         try:
             voice = win32com.client.Dispatch("SAPI.SpVoice")
-            # Map WPM [80..350] to SAPI Rate [-6..+6]
             sapi_rate = max(-6, min(6, int(round((self._rate - 185) / 25.0))))
             voice.Rate = sapi_rate
-            if sapi_token_id:
-                for token in voice.GetVoices():
-                    if str(token.Id) == sapi_token_id:
+            if target_id:
+                voices_col = voice.GetVoices()
+                for idx in range(voices_col.Count):
+                    token = voices_col.Item(idx)
+                    if str(token.Id) == target_id:
                         voice.Voice = token
+                        del token
                         break
+                    del token
             stream = win32com.client.Dispatch("SAPI.SpMemoryStream")
-            stream.Format.Type = 22  # SAFT22kHz16BitMono
+            fmt = stream.Format
+            fmt.Type = 22  # SAFT22kHz16BitMono
             voice.AudioOutputStream = stream
             voice.Speak(text, 0)
             raw = bytes(stream.GetData())
             pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
             return pcm, 22050
         finally:
+            if voice is not None:
+                try:
+                    voice.AudioOutputStream = None
+                except Exception:  # noqa: BLE001
+                    pass
+            del voices_col
+            del fmt
+            del stream
+            del voice
             pythoncom.CoUninitialize()
 
     def _play_pcm(self, samples: np.ndarray, sample_rate: int, gen_id: int) -> None:
@@ -212,65 +344,139 @@ class UnifiedWindowsTTS(TTSBackend):
             return
         import sounddevice as sd
 
-        scaled = np.clip(samples * self._volume, -1.0, 1.0).astype(np.float32, copy=False)
-        block = int(sample_rate * 0.04)  # 40ms chunks -> sub-40ms interruption response
+        retried_default = False
+        device_idx = self._output_device_index
 
-        with self._play_lock:
-            if self._interrupt.is_set() or gen_id != self._generation:
+        while not self._interrupt.is_set() and gen_id == self._generation:
+            target_sr = select_output_samplerate(device_idx, preferred_sr=48000)
+            resampled = resample_audio(samples, orig_sr=sample_rate, target_sr=target_sr)
+            ready = _normalize_and_envelope(resampled, target_sr, volume=self._volume)
+            if ready.size == 0:
                 return
-            with sd.OutputStream(
-                samplerate=sample_rate,
-                channels=1,
-                dtype="float32",
-                device=self._output_device_index,
-            ) as out:
-                for idx in range(0, len(scaled), block):
+
+            # 30ms blocks give smooth continuous playback + instant (<30ms) barge-in stop
+            block = max(256, int(target_sr * 0.03))
+            stream = None
+            try:
+                stream = sd.OutputStream(
+                    samplerate=target_sr,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=block,
+                    latency="low",
+                    device=device_idx,
+                )
+                with self._lock:
+                    if self._interrupt.is_set() or gen_id != self._generation:
+                        stream.close()
+                        return
+                    self._active_stream = stream
+                stream.start()
+
+                for idx in range(0, len(ready), block):
                     if self._interrupt.is_set() or gen_id != self._generation:
                         break
-                    chunk = scaled[idx : idx + block].reshape(-1, 1)
-                    out.write(chunk)
+                    chunk = ready[idx : idx + block]
+                    if chunk.size < block:
+                        # Pad final tail block with zeros so PortAudio never cuts off the last syllable
+                        padded = np.zeros(block, dtype=np.float32)
+                        padded[: chunk.size] = chunk
+                        chunk = padded
+                    stream.write(chunk.reshape(-1, 1))
+                # Allow hardware buffer drain when not interrupted
+                if not self._interrupt.is_set() and gen_id == self._generation:
+                    time.sleep(0.04)
+                self._last_error = None
+                return
+            except Exception as exc:  # noqa: BLE001
+                if self._interrupt.is_set() or gen_id != self._generation:
+                    return
+                self._last_error = f"Audio output error: {exc}"
+                logger.warning("TTS OutputStream error on device %s: %s", device_idx, exc)
+                if not retried_default and device_idx is not None:
+                    retried_default = True
+                    device_idx = None
+                    self._output_device_index = None
+                    continue
+                return
+            finally:
+                with self._lock:
+                    if self._active_stream is stream:
+                        self._active_stream = None
+                if stream is not None:
+                    try:
+                        stream.stop()
+                        stream.close()
+                    except Exception:  # noqa: BLE001
+                        pass
 
-    def _run_utterance(self, raw_text: str, gen_id: int) -> None:
-        clean = sanitize_speech_text(raw_text)
-        if not clean:
+    def _synthesize(self, clean_text: str) -> tuple[np.ndarray, int]:
+        if self._voice_id.startswith("sapi:"):
+            self._last_backend = "sapi5"
+            return self._synthesize_sapi(clean_text, self._voice_id[len("sapi:") :])
+
+        # Skip Edge-TTS temporarily if it recently failed (prevents multi-second lag per turn)
+        if time.monotonic() >= self._edge_disabled_until:
+            edge_name = self._voice_id[len("edge:") :] if self._voice_id.startswith("edge:") else self._voice_id
+            try:
+                pcm, sr = self._synthesize_edge(clean_text, edge_name)
+                if pcm.size > 0:
+                    self._last_backend = f"edge:{edge_name}"
+                    return pcm, sr
+            except Exception as exc:  # noqa: BLE001
+                self._edge_disabled_until = time.monotonic() + _EDGE_RETRY_COOLDOWN_S
+                self._last_error = f"Edge neural TTS unavailable; using local Windows voice ({exc})"
+                logger.info(
+                    "Edge TTS unavailable (%s); switching to local Windows SAPI5 for %.0fs.",
+                    exc,
+                    _EDGE_RETRY_COOLDOWN_S,
+                )
+
+        self._last_backend = "sapi5"
+        return self._synthesize_sapi(clean_text)
+
+    def _run_utterance(self, clean_text: str, gen_id: int) -> None:
+        if not clean_text or gen_id != self._generation or self._interrupt.is_set():
             return
         self._speaking.set()
         try:
+            pcm, sr = self._synthesize(clean_text)
             if gen_id != self._generation or self._interrupt.is_set():
                 return
-            if self._voice_id.startswith("sapi:"):
-                pcm, sr = self._synthesize_sapi(clean, self._voice_id[len("sapi:") :])
-            else:
-                edge_name = self._voice_id[len("edge:") :] if self._voice_id.startswith("edge:") else self._voice_id
-                try:
-                    pcm, sr = self._synthesize_edge(clean, edge_name)
-                except Exception as exc:  # noqa: BLE001
-                    logger.info("Edge TTS unavailable (%s); using offline Windows SAPI5.", exc)
-                    pcm, sr = self._synthesize_sapi(clean)
-
             self._play_pcm(pcm, sr, gen_id)
         except Exception as exc:  # noqa: BLE001
+            self._last_error = f"TTS error: {exc}"
             logger.warning("TTS playback error: %s", exc)
         finally:
             if gen_id == self._generation:
                 self._speaking.clear()
+
+    def _worker_loop(self) -> None:
+        while not self._shutdown:
+            try:
+                gen_id, clean_text = self._queue.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            if gen_id != self._generation or self._interrupt.is_set():
+                continue
+            self._run_utterance(clean_text, gen_id)
 
     def speak(self, text: str, blocking: bool = False) -> None:
         clean = sanitize_speech_text(text)
         if not clean:
             return
         self.stop()
-        self._interrupt.clear()
-        gen_id = self._generation
+        with self._lock:
+            self._interrupt.clear()
+            gen_id = self._generation
         if blocking:
             self._run_utterance(clean, gen_id)
             return
-        self._thread = threading.Thread(
-            target=self._run_utterance,
-            args=(clean, gen_id),
-            daemon=True,
-        )
-        self._thread.start()
+        self._ensure_worker()
+        try:
+            self._queue.put_nowait((gen_id, clean))
+        except queue.Full:
+            pass
 
 
 class Pyttsx3TTS(UnifiedWindowsTTS):

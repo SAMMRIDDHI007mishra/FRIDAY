@@ -593,7 +593,14 @@ def create_workstation_app(
     def api_vision_describe():
         if not active_vision.camera_active:
             return jsonify({"error": "Camera is off. Enable camera first."}), 409
-        res = active_engine.process_command("what do you see")
+        payload = request.get_json(silent=True) or {}
+        focus = str(payload.get("focus", "general")).strip().lower()
+        prompt_map = {
+            "held_object": "what am i holding",
+            "expression": "describe my facial expression",
+            "general": "what can you see",
+        }
+        res = active_engine.process_command(prompt_map.get(focus, "what can you see"))
         if active_voice.config.speak_replies:
             active_voice.speak_reply(res.text, blocking=False)
         _emit_event("assistant", res.text, intent=res.intent, provider=res.provider, tools_used=res.tools_used, source="vision")

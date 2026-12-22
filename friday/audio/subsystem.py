@@ -53,7 +53,7 @@ class VoiceConfig:
     silence_chunks_to_commit: int = 8
     pre_roll_chunks: int = 5
     max_utterance_seconds: float = 15.0
-    energy_threshold: float = 0.015
+    energy_threshold: float = 0.005
     speech_rate: int = 185
     volume: float = 0.95
     speak_replies: bool = True
@@ -173,7 +173,7 @@ class VoiceSubsystem:
             if hasattr(self.tts, "set_volume"):
                 self.tts.set_volume(self.config.volume)
         if energy_threshold is not None:
-            val = max(0.002, min(float(energy_threshold), 0.25))
+            val = max(0.001, min(float(energy_threshold), 0.25))
             self.config.energy_threshold = val
             self.vad.energy_threshold = val
         if speak_replies is not None:

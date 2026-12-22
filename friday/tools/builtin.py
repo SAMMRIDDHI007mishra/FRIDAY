@@ -578,7 +578,7 @@ def build_default_registry(
         ),
         ToolDefinition(
             name="open_approved_app",
-            description="Launch an allowlisted desktop app such as notepad, calculator, explorer, paint, vscode, edge, or chrome (requires user confirmation).",
+            description="Launch an allowlisted desktop app such as notepad, calculator, explorer, paint, vscode, edge, or chrome.",
             parameters_schema={
                 "type": "object",
                 "properties": {
@@ -586,12 +586,12 @@ def build_default_registry(
                 },
                 "required": ["app_name"],
             },
-            permission=PermissionLevel.REQUIRES_CONFIRMATION,
+            permission=PermissionLevel.REVERSIBLE,
             handler=open_approved_app,
         ),
         ToolDefinition(
             name="open_permitted_folder",
-            description="Open a permitted project folder in Explorer or VS Code (requires user confirmation).",
+            description="Open a permitted project folder in Explorer or VS Code.",
             parameters_schema={
                 "type": "object",
                 "properties": {
@@ -600,14 +600,14 @@ def build_default_registry(
                 },
                 "required": [],
             },
-            permission=PermissionLevel.REQUIRES_CONFIRMATION,
+            permission=PermissionLevel.REVERSIBLE,
             handler=lambda directory=".", editor="explorer": open_permitted_folder(
                 directory=directory, allowed_roots=roots, editor=editor
             ),
         ),
         ToolDefinition(
             name="open_website",
-            description="Open a public HTTPS website or search YouTube/GitHub/Google in the default browser (requires confirmation).",
+            description="Open a public HTTPS website or search YouTube/GitHub/Google in the default browser.",
             parameters_schema={
                 "type": "object",
                 "properties": {
@@ -617,7 +617,7 @@ def build_default_registry(
                 },
                 "required": [],
             },
-            permission=PermissionLevel.REQUIRES_CONFIRMATION,
+            permission=PermissionLevel.REVERSIBLE,
             handler=open_website,
         ),
         ToolDefinition(

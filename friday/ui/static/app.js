@@ -100,9 +100,14 @@ function setDrawer(open) {
   settingsDrawer.hidden = !open;
   drawerBackdrop.hidden = !open;
 }
-document.getElementById("settings-toggle-btn").addEventListener("click", () => setDrawer(true));
+document.getElementById("settings-toggle-btn").addEventListener("click", () => {
+  setDrawer(settingsDrawer.hidden);
+});
 document.getElementById("settings-close-btn").addEventListener("click", () => setDrawer(false));
 drawerBackdrop.addEventListener("click", () => setDrawer(false));
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !settingsDrawer.hidden) setDrawer(false);
+});
 
 function renderVoiceSummary(v) {
   const st = String(v.state || "idle");
@@ -128,7 +133,7 @@ function renderVoiceSummary(v) {
   micBar.hidden = !showMic;
   if (showMic) {
     micBarLabel.textContent = st === "recording_ptt" ? "Recording… click Mic to send" : "Listening for voice…";
-    const pct = Math.min(100, Math.round((Number(v.current_level || 0) / 0.08) * 100));
+    const pct = Math.min(100, Math.round((Number(v.current_level || 0) / 0.03) * 100));
     micLevelBar.style.width = `${pct}%`;
   }
 
@@ -462,7 +467,7 @@ async function refreshVoiceAndHardware() {
       document.getElementById("rate-val").textContent = voiceRate.value;
       voiceVol.value = Math.round((v.volume ?? 0.95) * 100);
       document.getElementById("vol-val").textContent = `${voiceVol.value}%`;
-      voiceSens.value = v.energy_threshold || 0.015;
+      voiceSens.value = v.energy_threshold || 0.005;
       document.getElementById("sens-val").textContent = voiceSens.value;
 
       micDeviceSelect.innerHTML = '<option value="">System Default Mic</option>';

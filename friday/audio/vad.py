@@ -10,7 +10,7 @@ import numpy as np
 class EnergyVAD:
     """Real-time RMS energy Voice Activity Detector with optional adaptive noise floor."""
 
-    def __init__(self, energy_threshold: float = 0.015) -> None:
+    def __init__(self, energy_threshold: float = 0.005) -> None:
         if energy_threshold <= 0:
             raise ValueError("energy_threshold must be positive.")
         self.energy_threshold = float(energy_threshold)

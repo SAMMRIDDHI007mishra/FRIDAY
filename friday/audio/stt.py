@@ -90,10 +90,17 @@ class OnnxWhisperSTT(STTBackend):
         arr = _normalize_mono_16k(audio, sample_rate)
         if arr.size < 1600:
             return ""
-        # Skip near-silent segments to prevent Whisper hallucinations.
+        # Skip truly silent segments while allowing quiet laptop microphones through.
+        arr = arr - float(np.mean(arr))
         rms = float(np.sqrt(np.mean(np.square(arr))))
-        if rms < 0.002:
+        if rms < 0.0008:
             return ""
+
+        # Automatic peak gain normalization so soft speech transcribes accurately on digital mic arrays
+        peak = float(np.max(np.abs(arr)))
+        if peak > 0.005 and peak < 0.55:
+            gain = min(20.0, 0.72 / peak)
+            arr = np.clip(arr * gain, -1.0, 1.0).astype(np.float32, copy=False)
 
         try:
             model = self._ensure_model()
@@ -103,7 +110,7 @@ class OnnxWhisperSTT(STTBackend):
             logger.warning("OnnxWhisperSTT failed: %s", exc)
             raise
 
-        if text.lower() in _HALLUCINATION_PHRASES and rms < 0.01:
+        if text.lower() in _HALLUCINATION_PHRASES and rms < 0.004:
             return ""
         return text
 

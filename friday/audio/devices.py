@@ -113,7 +113,8 @@ def select_capture_samplerate(device_index: int | None, preferred_sr: int = 1600
 
         dev = sd.query_devices(device=device_index, kind="input")
         default_sr = int(round(float(dev.get("default_samplerate", preferred_sr))))
-        candidates = [preferred_sr, default_sr, 48000, 44100, 16000]
+        # Prefer device native sample rate first (scipy resample_poly downsamples cleanly vs MME driver)
+        candidates = [default_sr, 48000, 44100, preferred_sr, 16000]
         seen: set[int] = set()
         for sr in candidates:
             if sr in seen or sr <= 0:

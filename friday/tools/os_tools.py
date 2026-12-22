@@ -445,14 +445,15 @@ def organize_move_file(
 
 
 def _find_approved_executable(app_key: str) -> str | None:
+    # Prefer native .exe paths (e.g. Code.exe) over .cmd wrappers for reliable shell=False launch
+    for path in _KNOWN_APP_PATHS.get(app_key, ()):
+        if path.exists() and path.is_file():
+            return str(path)
     candidates = APPROVED_WINDOWS_APPS.get(app_key, ())
     for exe in candidates:
         found = shutil.which(exe)
         if found:
             return found
-    for path in _KNOWN_APP_PATHS.get(app_key, ()):
-        if path.exists() and path.is_file():
-            return str(path)
     return None
 
 

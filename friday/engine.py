@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import re
+import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -11,13 +13,16 @@ from commands.date_commands import get_date
 from commands.greetings import get_greeting
 from commands.time_commands import get_time
 from config import CONFIG_FILE, load_config, save_config
-from friday.brain.base import LLMProvider, LLMProviderError
+from friday.brain.base import ChatMessage, LLMProvider, LLMProviderError
 from friday.brain.context import ConversationContext
-from friday.brain.factory import create_provider
+from friday.brain.factory import available_provider_names, create_provider
 from friday.brain.prompts import build_system_prompt
 from friday.core.agent import AgentLoop
+from friday.events import EventBus
 from friday.memory.store import DEFAULT_DB_PATH, MemoryStore
 from friday.models import EngineResponse
+from friday.tasks.manager import TaskManager
+from friday.tasks.scheduler import ReminderScheduler
 from friday.tools.builtin import build_default_registry
 from friday.tools.registry import ConfirmationCallback, ToolRegistry
 from memory import MEMORY_FILE
@@ -47,9 +52,14 @@ class FridayEngine:
         max_agent_steps: int = 5,
         vision: VisionSubsystem | None = None,
         hal: HardwareAbstractionLayer | None = None,
+        task_manager: TaskManager | None = None,
+        event_bus: EventBus | None = None,
+        start_scheduler: bool = False,
     ) -> None:
         self.config_path = config_path
         self.memory_path = memory_path
+        self.session_id = uuid.uuid4().hex[:12]
+        self.event_bus = event_bus or EventBus()
 
         if config is not None:
             self.config = config
@@ -81,6 +91,14 @@ class FridayEngine:
                 enabled=memory_enabled,
             )
 
+        self.task_manager = task_manager or TaskManager(db_path=self.memory_store.db_path)
+        self.scheduler = ReminderScheduler(
+            task_manager=self.task_manager,
+            event_bus=self.event_bus,
+        )
+        if start_scheduler:
+            self.scheduler.start()
+
         if provider is not None:
             self.provider: LLMProvider | None = provider
         elif auto_discover_provider:
@@ -96,9 +114,41 @@ class FridayEngine:
             confirmation_callback=confirmation_callback,
             vision=self.vision,
             hal=self.hal,
+            task_manager=self.task_manager,
+            event_bus=self.event_bus,
         )
         self.max_agent_steps = max_agent_steps
         self.context = ConversationContext(max_messages=context_max_messages)
+        self.event_bus.publish(
+            "conversation_started",
+            "engine",
+            {"session_id": self.session_id, "assistant_name": self.assistant_name},
+        )
+
+    def shutdown(self) -> None:
+        """Gracefully stop background scheduler and attached hardware/vision handles."""
+        self.scheduler.stop()
+        if self.vision is not None and getattr(self.vision, "camera_active", False):
+            self.vision.stop_camera()
+
+    def switch_provider(self, provider_name: str, model: str | None = None) -> dict[str, Any]:
+        """Switch the active AI brain provider/model live without restarting FRIDAY."""
+        choice = provider_name.strip().lower()
+        new_provider = create_provider(self.config, preferred_override=choice, model_override=model)
+        if choice not in ("none", "offline") and new_provider is None:
+            self.last_brain_error = f"Provider '{choice}' is not configured or unreachable."
+            return self.brain_status()
+        self.provider = new_provider
+        self.last_brain_error = None
+        status = self.brain_status()
+        if self.provider is not None:
+            self.verify_brain()
+            status = self.brain_status()
+        self.event_bus.publish("brain_switched", "engine", {"provider": status["provider"], "model": status["model"]})
+        return status
+
+    def list_providers(self) -> list[dict[str, Any]]:
+        return available_provider_names(self.config)
 
     def set_confirmation_callback(self, callback: ConfirmationCallback | None) -> None:
         """Attach or replace the confirmation callback on the underlying ToolRegistry."""
@@ -227,6 +277,17 @@ class FridayEngine:
             "look at the camera",
         ]:
             return "vision_describe"
+        if cleaned in [
+            "daily summary",
+            "summarize my upcoming tasks",
+            "summarise my upcoming tasks",
+            "what do i have to complete today",
+            "what do i have today",
+            "my tasks",
+            "list tasks",
+            "upcoming deadlines",
+        ]:
+            return "daily_summary"
         if cleaned.startswith("open ") and len(cleaned.split()) == 2:
             return "open_app"
         if cleaned.startswith("calculate "):
@@ -266,14 +327,44 @@ class FridayEngine:
 
         return normalized_key, raw_value
 
-    def _build_system_prompt(self) -> str:
-        """Construct a system prompt reflecting identity, personality, and stored memories."""
-        memories = self.memory_store.as_dict(limit=25, include_sensitive=False)
+    def _build_system_prompt(self, query: str = "") -> str:
+        """Construct a lean, relevant system prompt using hybrid memory, tasks, and episodic recall."""
+        memories = self.memory_store.retrieve_context(query, limit=8) if query else self.memory_store.as_dict(limit=8, include_sensitive=False)
+        if memories:
+            self.event_bus.publish("memory_retrieved", "memory", {"count": len(memories), "keys": list(memories.keys())})
+
+        upcoming = self.task_manager.context_lines(limit=8)
+        episodes: list[str] = []
+        if query and any(kw in query.lower() for kw in ("yesterday", "earlier", "last time", "before", "discuss", "previous", "told you", "said")):
+            past = self.memory_store.search_episodes(query, days=30, limit=5)
+            episodes = [f"- [{e.created_at[:10]}] {e.role}: {e.content[:200]}" for e in past]
+
         return build_system_prompt(
             assistant_name=self.assistant_name,
             user_name=self.user_name,
             personality=self.personality,
             memories=memories,
+            upcoming_tasks=upcoming,
+            recent_episodes=episodes,
+        )
+
+    def _record_episode_pair(
+        self,
+        command: str,
+        reply: str,
+        *,
+        intent: str,
+        provider: str,
+        tools_used: tuple[str, ...] = (),
+    ) -> None:
+        self.memory_store.record_episode(self.session_id, "user", command, intent=intent, provider=provider)
+        self.memory_store.record_episode(
+            self.session_id,
+            "assistant",
+            reply,
+            intent=intent,
+            provider=provider,
+            tools_used=tools_used,
         )
 
     def _respond_with_agent(self, command: str, intent_label: str) -> EngineResponse | None:
@@ -288,12 +379,13 @@ class FridayEngine:
         )
         try:
             run_result = agent.run(
-                system_prompt=self._build_system_prompt(),
+                system_prompt=self._build_system_prompt(query=command),
                 history=self.context.get_messages(),
                 user_input=command,
             )
         except LLMProviderError as exc:
             self.last_brain_error = str(exc)
+            self.event_bus.publish("brain_error", "brain", {"error": self.last_brain_error})
             logger.warning(
                 "LLM provider '%s' failed; falling back to rules: %s",
                 self.provider.name,
@@ -304,18 +396,116 @@ class FridayEngine:
         self.last_brain_error = None
         self.context.add_user_message(command)
         self.context.add_assistant_message(run_result.text)
+        model_name = run_result.model or str(getattr(self.provider, "model", ""))
+        tools_tuple = tuple(run_result.tools_used)
+        self._record_episode_pair(
+            command,
+            run_result.text,
+            intent=intent_label,
+            provider=run_result.provider,
+            tools_used=tools_tuple,
+        )
+        self.event_bus.publish(
+            "response_generated",
+            "brain",
+            {
+                "text": run_result.text,
+                "intent": intent_label,
+                "provider": run_result.provider,
+                "model": model_name,
+                "tools_used": list(tools_tuple),
+            },
+        )
         return EngineResponse(
             text=run_result.text,
             intent=intent_label,
             provider=run_result.provider,
-            model=run_result.model or str(getattr(self.provider, "model", "")),
-            tools_used=tuple(run_result.tools_used),
+            model=model_name,
+            tools_used=tools_tuple,
         )
 
-    def _record_rule_turn(self, command: str, reply: str) -> None:
-        """Keep short-term context updated even when a deterministic rule handles the request."""
+    def stream_command(self, command: str) -> Iterator[dict[str, Any]]:
+        """Yield live streaming token events (uses AgentLoop if tools needed or non-chat intent)."""
+        intent = self.get_intent(command)
+        tool_hint_words = (
+            "open ", "create ", "remind", "task", "search ", "find ", "file", "pdf", "folder",
+            "battery", "cpu", "ram", "running", "camera", "see ", "calculate", "remember",
+            "forget", "youtube", "script", "hardware", "sensor", "led", "deadline", "yesterday",
+            "summary", "complete ", "delete ", "snooze",
+        )
+        needs_tools = (
+            intent != "unknown"
+            or any(w in command.lower() for w in tool_hint_words)
+            or self.provider is None
+            or not self.provider.is_available()
+        )
+        if needs_tools:
+            res = self.process_command(command)
+            yield {
+                "type": "done",
+                "text": res.text,
+                "intent": res.intent,
+                "provider": res.provider,
+                "model": res.model,
+                "tools_used": list(res.tools_used),
+                "error": res.error,
+                "should_exit": res.should_exit,
+            }
+            return
+
+        messages = [
+            ChatMessage(role="system", content=self._build_system_prompt(query=command)),
+            *self.context.get_messages(),
+            ChatMessage(role="user", content=command),
+        ]
+        chunks: list[str] = []
+        try:
+            for chunk in self.provider.generate_stream(messages):
+                chunks.append(chunk)
+                yield {"type": "token", "token": chunk}
+        except LLMProviderError as exc:
+            self.last_brain_error = str(exc)
+            self.event_bus.publish("brain_error", "brain", {"error": self.last_brain_error})
+            fallback = self.process_command(command)
+            yield {
+                "type": "done",
+                "text": fallback.text,
+                "intent": fallback.intent,
+                "provider": fallback.provider,
+                "model": fallback.model,
+                "tools_used": list(fallback.tools_used),
+                "error": fallback.error,
+                "should_exit": fallback.should_exit,
+            }
+            return
+
+        full_text = "".join(chunks).strip() or "I am ready to help."
+        self.last_brain_error = None
+        self.context.add_user_message(command)
+        self.context.add_assistant_message(full_text)
+        model_name = str(getattr(self.provider, "model", ""))
+        self._record_episode_pair(command, full_text, intent="llm", provider=self.provider.name)
+        self.event_bus.publish(
+            "response_generated",
+            "brain",
+            {"text": full_text, "intent": "llm", "provider": self.provider.name, "model": model_name, "tools_used": []},
+        )
+        yield {
+            "type": "done",
+            "text": full_text,
+            "intent": "llm",
+            "provider": self.provider.name,
+            "model": model_name,
+            "tools_used": [],
+            "error": None,
+            "should_exit": False,
+        }
+
+    def _record_rule_turn(self, command: str, reply: str, intent: str = "rules", tools_used: tuple[str, ...] = ()) -> None:
+        """Keep short-term context and episodic memory updated even for deterministic fast-paths."""
         self.context.add_user_message(command)
         self.context.add_assistant_message(reply)
+        self._record_episode_pair(command, reply, intent=intent, provider="rules", tools_used=tools_used)
 
     def process_command(self, command: str) -> EngineResponse:
         """Process one user command and return a structured EngineResponse."""
@@ -369,12 +559,21 @@ class FridayEngine:
         if intent == "vision_describe":
             res = self.registry.execute("describe_camera_view")
             reply = res.output if res.success else (res.error or "Camera inspection unavailable.")
-            self._record_rule_turn(command, reply)
+            self._record_rule_turn(command, reply, intent=intent, tools_used=("describe_camera_view",))
             return EngineResponse(
                 text=reply,
                 intent=intent,
                 tools_used=("describe_camera_view",),
             )
+
+        if intent == "daily_summary":
+            # Prefer conversational synthesis when LLM is online; otherwise deterministic summary
+            agent_response = self._respond_with_agent(command, intent_label=intent)
+            if agent_response is not None:
+                return agent_response
+            reply = self.task_manager.format_daily_summary_text()
+            self._record_rule_turn(command, reply, intent=intent, tools_used=("daily_summary",))
+            return EngineResponse(text=reply, intent=intent, tools_used=("daily_summary",))
 
         if intent == "open_app":
             app_name = self.clean_command(command)[len("open ") :].strip()
@@ -420,8 +619,9 @@ class FridayEngine:
                 self.memory_store.upsert(key, value)
             except PermissionError as exc:
                 return EngineResponse(text=str(exc), intent=intent)
+            self.event_bus.publish("memory_updated", "memory", {"action": "upsert", "key": key})
             reply = "I'll remember that."
-            self._record_rule_turn(command, reply)
+            self._record_rule_turn(command, reply, intent=intent)
             return EngineResponse(text=reply, intent=intent)
 
         if intent == "recall":

@@ -8,9 +8,11 @@ from typing import TYPE_CHECKING, Any
 
 from commands.date_commands import get_date
 from commands.time_commands import get_time
+from friday.events import EventBus
 from friday.hardware.models import ACTUATOR_COMMANDS, READ_ONLY_HARDWARE_COMMANDS, HardwareCommandType
 from friday.hardware.transports import list_serial_ports
 from friday.memory.store import MEMORY_CATEGORIES, MemoryStore, is_potentially_sensitive
+from friday.tasks.manager import RECURRENCE_OPTIONS, TASK_PRIORITIES, TaskManager, format_local_time
 from friday.tools.base import PermissionLevel, ToolDefinition, ToolResult
 from friday.tools.os_tools import (
     create_directory,
@@ -20,9 +22,11 @@ from friday.tools.os_tools import (
     list_permitted_files,
     open_approved_app,
     open_permitted_folder,
+    open_website,
     organize_move_file,
     read_pdf_file,
     read_text_file,
+    run_approved_script,
     safe_calculate,
     search_permitted_files,
     web_search,
@@ -43,14 +47,17 @@ def build_default_registry(
     confirmation_callback: ConfirmationCallback | None = None,
     vision: VisionSubsystem | None = None,
     hal: HardwareAbstractionLayer | None = None,
+    task_manager: TaskManager | None = None,
+    event_bus: EventBus | None = None,
 ) -> ToolRegistry:
-    """Create a ToolRegistry populated with safe read-only, memory, vision, hardware, and confirmation-gated tools."""
+    """Create a ToolRegistry populated with safe read-only, memory, task, web, OS, vision, and hardware tools."""
     roots = allowed_roots or (Path.cwd(),)
     store = memory_store or MemoryStore(
         db_path=memory_path.with_suffix(".db"),
         legacy_json_path=memory_path,
     )
-    registry = ToolRegistry(confirmation_callback=confirmation_callback)
+    tasks = task_manager or TaskManager(db_path=store.db_path)
+    registry = ToolRegistry(confirmation_callback=confirmation_callback, event_bus=event_bus)
 
     def _tool_time() -> ToolResult:
         now = get_time()
@@ -83,6 +90,8 @@ def build_default_registry(
 
         verified_rec = store.get(rec.key)
         verified = verified_rec is not None and verified_rec.value == rec.value
+        if event_bus is not None:
+            event_bus.publish("memory_updated", "memory", {"action": "upsert", "key": rec.key, "category": rec.category})
         return ToolResult(
             success=verified,
             verified=verified,
@@ -119,6 +128,137 @@ def build_default_registry(
             return ToolResult(success=True, verified=True, output="No stored memories yet.")
         lines = [f"- [{m.category}] {m.key}: {m.value}" for m in records]
         return ToolResult(success=True, verified=True, output="\n".join(lines), data={"count": len(records)})
+
+    def _tool_search_episodes(query: str, days: int = 30) -> ToolResult:
+        eps = store.search_episodes(query=query, days=days if days > 0 else None, limit=8)
+        if not eps:
+            return ToolResult(success=True, verified=True, output=f"No past conversation entries matched '{query}'.")
+        lines = [f"- [{ep.created_at[:16].replace('T', ' ')}] {ep.role}: {ep.content[:240]}" for ep in eps]
+        return ToolResult(success=True, verified=True, output="\n".join(lines), data={"count": len(eps)})
+
+    def _tool_create_task(
+        title: str,
+        due: str = "",
+        priority: str = "medium",
+        category: str = "general",
+        description: str = "",
+        recurrence: str = "none",
+    ) -> ToolResult:
+        try:
+            rec = tasks.create_task(
+                title=title,
+                description=description,
+                category=category,
+                priority=priority,
+                due=due or None,
+                recurrence=recurrence,
+            )
+        except ValueError as exc:
+            return ToolResult(success=False, output="", error=str(exc))
+        if event_bus is not None:
+            event_bus.publish("task_updated", "tasks", {"action": "created", "id": rec.id, "title": rec.title})
+        return ToolResult(
+            success=True,
+            verified=True,
+            output=f"Created task #{rec.id}: '{rec.title}' [priority={rec.priority}, category={rec.category}, due={format_local_time(rec.due_at)}].",
+            data={"id": rec.id, "title": rec.title, "due_at": rec.due_at},
+        )
+
+    def _tool_list_tasks(status: str = "pending", category: str = "") -> ToolResult:
+        items = tasks.list_tasks(status=status, category=category or None, limit=25)
+        if not items:
+            return ToolResult(success=True, verified=True, output=f"No {status} tasks found.")
+        lines = [
+            f"- #{t.id} [{t.priority}/{t.status}] ({t.category}) {t.title} — due: {format_local_time(t.due_at)}"
+            for t in items
+        ]
+        return ToolResult(success=True, verified=True, output="\n".join(lines), data={"count": len(items)})
+
+    def _tool_update_task(
+        task_ref: str,
+        due: str = "",
+        priority: str = "",
+        title: str = "",
+        category: str = "",
+    ) -> ToolResult:
+        found = tasks.find_task(task_ref)
+        if found is None:
+            return ToolResult(success=False, output="", error=f"Could not find task matching '{task_ref}'.")
+        try:
+            updated = tasks.update_task(
+                found.id,
+                title=title or None,
+                category=category or None,
+                priority=priority or None,
+                due=due if due != "" else None,
+            )
+        except ValueError as exc:
+            return ToolResult(success=False, output="", error=str(exc))
+        if updated is None:
+            return ToolResult(success=False, output="", error="Task update failed.")
+        if event_bus is not None:
+            event_bus.publish("task_updated", "tasks", {"action": "updated", "id": updated.id, "title": updated.title})
+        return ToolResult(
+            success=True,
+            verified=True,
+            output=f"Updated task #{updated.id}: '{updated.title}' [priority={updated.priority}, due={format_local_time(updated.due_at)}].",
+            data={"id": updated.id, "due_at": updated.due_at},
+        )
+
+    def _tool_complete_task(task_ref: str) -> ToolResult:
+        found = tasks.find_task(task_ref)
+        if found is None:
+            return ToolResult(success=False, output="", error=f"Could not find task matching '{task_ref}'.")
+        done = tasks.complete_task(found.id)
+        if done is None:
+            return ToolResult(success=False, output="", error="Could not complete task.")
+        if event_bus is not None:
+            event_bus.publish("task_updated", "tasks", {"action": "completed", "id": done.id, "title": done.title})
+        return ToolResult(success=True, verified=True, output=f"Completed task #{done.id}: '{done.title}'.")
+
+    def _tool_delete_task(task_ref: str) -> ToolResult:
+        found = tasks.find_task(task_ref)
+        if found is None:
+            return ToolResult(success=False, output="", error=f"Could not find task matching '{task_ref}'.")
+        ok = tasks.delete_task(found.id)
+        if ok and event_bus is not None:
+            event_bus.publish("task_updated", "tasks", {"action": "deleted", "id": found.id})
+        return ToolResult(success=ok, verified=ok, output=f"Deleted task #{found.id}: '{found.title}'." if ok else "")
+
+    def _tool_create_reminder(message: str, when: str, recurrence: str = "none") -> ToolResult:
+        try:
+            rem = tasks.create_reminder(message=message, when=when, recurrence=recurrence)
+        except ValueError as exc:
+            return ToolResult(success=False, output="", error=str(exc))
+        if event_bus is not None:
+            event_bus.publish("task_updated", "reminders", {"action": "reminder_created", "id": rem.id, "message": rem.message})
+        return ToolResult(
+            success=True,
+            verified=True,
+            output=f"Reminder #{rem.id} scheduled for {format_local_time(rem.remind_at)}: '{rem.message}' (recurrence: {rem.recurrence}).",
+            data={"id": rem.id, "remind_at": rem.remind_at},
+        )
+
+    def _tool_list_reminders(status: str = "active") -> ToolResult:
+        items = tasks.list_reminders(status=status, limit=25)
+        if not items:
+            return ToolResult(success=True, verified=True, output=f"No {status} reminders.")
+        lines = [f"- #{r.id} [{r.status}/{r.recurrence}] {r.message} — at {format_local_time(r.remind_at)}" for r in items]
+        return ToolResult(success=True, verified=True, output="\n".join(lines), data={"count": len(items)})
+
+    def _tool_snooze_reminder(reminder_id: int, minutes: int = 30) -> ToolResult:
+        updated = tasks.snooze_reminder(reminder_id, minutes=minutes)
+        if updated is None:
+            return ToolResult(success=False, output="", error=f"Reminder #{reminder_id} not found.")
+        return ToolResult(
+            success=True,
+            verified=True,
+            output=f"Snoozed reminder #{updated.id} until {format_local_time(updated.remind_at)}.",
+        )
+
+    def _tool_daily_summary() -> ToolResult:
+        text = tasks.format_daily_summary_text()
+        return ToolResult(success=True, verified=True, output=text)
 
     def _tool_describe_camera() -> ToolResult:
         if vision is None:
@@ -464,6 +604,175 @@ def build_default_registry(
             handler=lambda directory=".", editor="explorer": open_permitted_folder(
                 directory=directory, allowed_roots=roots, editor=editor
             ),
+        ),
+        ToolDefinition(
+            name="open_website",
+            description="Open a public HTTPS website or search YouTube/GitHub/Google in the default browser (requires confirmation).",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Public HTTPS URL (optional if site is provided)."},
+                    "site": {"type": "string", "description": "Supported shortcut site: 'youtube', 'github', 'google', or 'duckduckgo'."},
+                    "search_query": {"type": "string", "description": "Optional search query for the site."},
+                },
+                "required": [],
+            },
+            permission=PermissionLevel.REQUIRES_CONFIRMATION,
+            handler=open_website,
+        ),
+        ToolDefinition(
+            name="run_approved_script",
+            description="Execute a local Python (.py) script strictly inside permitted directories without shell (requires confirmation).",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "script_path": {"type": "string", "description": "Path to .py script inside permitted directories."},
+                    "args": {"type": "string", "description": "Optional space-separated arguments."},
+                },
+                "required": ["script_path"],
+            },
+            permission=PermissionLevel.REQUIRES_CONFIRMATION,
+            handler=lambda script_path, args="": run_approved_script(
+                script_path=script_path, args=args, allowed_roots=roots
+            ),
+        ),
+        ToolDefinition(
+            name="search_past_conversations",
+            description="Search persistent episodic memory from earlier sessions (e.g., what was discussed yesterday).",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Topic or phrase to search for."},
+                    "days": {"type": "integer", "description": "Optional lookback window in days (default 30)."},
+                },
+                "required": ["query"],
+            },
+            permission=PermissionLevel.READ_ONLY,
+            handler=_tool_search_episodes,
+        ),
+        ToolDefinition(
+            name="create_task",
+            description=f"Create a persistent task. Priorities: {', '.join(TASK_PRIORITIES)}. Recurrence: {', '.join(RECURRENCE_OPTIONS)}.",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short task title."},
+                    "due": {"type": "string", "description": "Optional deadline like 'tomorrow at 7 PM', 'friday', or ISO date."},
+                    "priority": {"type": "string", "description": "low, medium, high, or urgent."},
+                    "category": {"type": "string", "description": "Task category (e.g., study, project, personal)."},
+                    "description": {"type": "string", "description": "Optional details."},
+                    "recurrence": {"type": "string", "description": "none, daily, weekly, or monthly."},
+                },
+                "required": ["title"],
+            },
+            permission=PermissionLevel.REVERSIBLE,
+            handler=_tool_create_task,
+        ),
+        ToolDefinition(
+            name="list_tasks",
+            description="List persistent tasks filtered by status ('pending', 'completed', 'all') and optional category.",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string", "description": "pending, completed, or all."},
+                    "category": {"type": "string", "description": "Optional category filter."},
+                },
+                "required": [],
+            },
+            permission=PermissionLevel.READ_ONLY,
+            handler=_tool_list_tasks,
+        ),
+        ToolDefinition(
+            name="update_task",
+            description="Modify an existing task's deadline, priority, title, or category.",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "task_ref": {"type": "string", "description": "Task ID or substring of task title."},
+                    "due": {"type": "string", "description": "New deadline (e.g., 'friday', 'tomorrow at 9am')."},
+                    "priority": {"type": "string", "description": "New priority."},
+                    "title": {"type": "string", "description": "New title."},
+                    "category": {"type": "string", "description": "New category."},
+                },
+                "required": ["task_ref"],
+            },
+            permission=PermissionLevel.REVERSIBLE,
+            handler=_tool_update_task,
+        ),
+        ToolDefinition(
+            name="complete_task",
+            description="Mark a task as completed by ID or title match.",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "task_ref": {"type": "string", "description": "Task ID or title match."},
+                },
+                "required": ["task_ref"],
+            },
+            permission=PermissionLevel.REVERSIBLE,
+            handler=_tool_complete_task,
+        ),
+        ToolDefinition(
+            name="delete_task",
+            description="Permanently delete a task by ID or title match (requires confirmation).",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "task_ref": {"type": "string", "description": "Task ID or title match."},
+                },
+                "required": ["task_ref"],
+            },
+            permission=PermissionLevel.REQUIRES_CONFIRMATION,
+            handler=_tool_delete_task,
+        ),
+        ToolDefinition(
+            name="create_reminder",
+            description="Schedule a persistent reminder that survives restarts (e.g., 'tomorrow at 7 PM', 'in 30 minutes').",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "message": {"type": "string", "description": "What to remind the user about."},
+                    "when": {"type": "string", "description": "Natural-language time or ISO datetime."},
+                    "recurrence": {"type": "string", "description": "none, daily, weekly, or monthly."},
+                },
+                "required": ["message", "when"],
+            },
+            permission=PermissionLevel.REVERSIBLE,
+            handler=_tool_create_reminder,
+        ),
+        ToolDefinition(
+            name="list_reminders",
+            description="List scheduled reminders ('active', 'triggered', 'dismissed', 'all').",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string", "description": "Reminder status filter."},
+                },
+                "required": [],
+            },
+            permission=PermissionLevel.READ_ONLY,
+            handler=_tool_list_reminders,
+        ),
+        ToolDefinition(
+            name="snooze_reminder",
+            description="Snooze a reminder by a number of minutes (default 30).",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "reminder_id": {"type": "integer", "description": "Numeric reminder ID."},
+                    "minutes": {"type": "integer", "description": "Minutes to snooze (default 30)."},
+                },
+                "required": ["reminder_id"],
+            },
+            permission=PermissionLevel.REVERSIBLE,
+            handler=_tool_snooze_reminder,
+        ),
+        ToolDefinition(
+            name="daily_summary",
+            description="Summarize pending tasks, overdue items, upcoming deadlines, and active reminders.",
+            parameters_schema={"type": "object", "properties": {}, "required": []},
+            permission=PermissionLevel.READ_ONLY,
+            handler=_tool_daily_summary,
         ),
         ToolDefinition(
             name="describe_camera_view",

@@ -52,10 +52,12 @@ class VisionSubsystem:
         self,
         models_dir: Path = DEFAULT_VISION_MODELS_DIR,
         gesture_mapper: GestureActionMapper | None = None,
+        event_bus=None,
     ) -> None:
         self.models_dir = Path(models_dir)
         self.gesture_mapper = gesture_mapper or GestureActionMapper()
         self.wave_detector = WaveDetector()
+        self.event_bus = event_bus
 
         # Privacy invariant: camera is ALWAYS disabled by default until user enables it.
         self._camera_active: bool = False
@@ -467,4 +469,15 @@ class VisionSubsystem:
             backend_notes=tuple(self._backend_notes),
         )
         self._last_result = result
+        if self.event_bus is not None and (faces or hands or objects or triggered_action):
+            self.event_bus.publish(
+                "vision_event",
+                "vision",
+                {
+                    "faces": len(faces),
+                    "gestures": [h.gesture.value for h in hands],
+                    "objects": [o.label for o in objects],
+                    "triggered_action": triggered_action,
+                },
+            )
         return result

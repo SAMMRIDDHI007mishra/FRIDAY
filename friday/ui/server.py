@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import uuid
@@ -11,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request, stream_with_context
 
 from friday.agents import AgentOrchestrator
 from friday.audio import VoiceMode, VoiceSubsystem, list_input_devices, list_output_devices
@@ -119,6 +120,8 @@ def create_workstation_app(
     active_vision = vision or VisionSubsystem()
     active_hal = hal or HardwareAbstractionLayer()
     active_engine = engine or FridayEngine(vision=active_vision, hal=active_hal)
+    if getattr(active_vision, "event_bus", None) is None:
+        active_vision.event_bus = active_engine.event_bus
     confirmations = ConfirmationManager()
 
     # Attach UI confirmation gate unless caller provided a custom callback already.
@@ -189,8 +192,18 @@ def create_workstation_app(
         store=active_engine.memory_store,
         registry=active_engine.registry,
         hal=active_hal,
+        task_manager=active_engine.task_manager,
         enabled=False,
     )
+    # Forward central EventBus reminder notifications to speech when enabled
+    def _on_system_event(ev) -> None:
+        if ev.event_type == "reminder_triggered":
+            msg = f"Reminder: {ev.payload.get('message', '')}"
+            _emit_event("assistant", msg, intent="reminder", source="scheduler")
+            if active_voice.config.speak_replies:
+                active_voice.speak_reply(msg, blocking=False)
+
+    active_engine.event_bus.subscribe("reminder_triggered", _on_system_event)
     orchestrator = AgentOrchestrator(
         store=active_engine.memory_store,
         registry=active_engine.registry,
@@ -231,20 +244,152 @@ def create_workstation_app(
             }
         )
 
+    @app.post("/api/chat/stream")
+    def api_chat_stream():
+        payload = request.get_json(silent=True) or {}
+        message = str(payload.get("message", "")).strip()
+        if not message:
+            return jsonify({"error": "Message cannot be empty."}), 400
+        speak = payload.get("speak")
+        active_voice.interrupt_speech()
+
+        def _gen():
+            for item in active_engine.stream_command(message):
+                if item.get("type") == "done" and (speak is True or (speak is None and active_voice.config.speak_replies)):
+                    active_voice.speak_reply(str(item.get("text", "")), blocking=False)
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+
+        return Response(
+            stream_with_context(_gen()),
+            mimetype="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     @app.get("/api/events")
     def api_events():
         since = request.args.get("since", default=0, type=int)
+        bus_since = request.args.get("bus_since", default=0, type=int)
         with events_lock:
             new_events = [e for e in events_log if e["seq"] > since]
             latest_seq = seq_counter["value"]
+        sys_events = [e.to_dict() for e in active_engine.event_bus.since(bus_since, limit=40)]
         return jsonify(
             {
                 "latest_seq": latest_seq,
+                "latest_bus_seq": active_engine.event_bus.latest_seq,
                 "events": new_events,
+                "system_events": sys_events,
                 "voice": active_voice.status(),
                 "confirmations": confirmations.list_pending(),
             }
         )
+
+    @app.get("/api/brain/status")
+    def api_brain_status():
+        return jsonify(
+            {
+                "active": active_engine.brain_status(),
+                "providers": active_engine.list_providers(),
+            }
+        )
+
+    @app.post("/api/brain/switch")
+    def api_brain_switch():
+        payload = request.get_json(silent=True) or {}
+        provider_name = str(payload.get("provider", "auto")).strip().lower()
+        model = str(payload.get("model", "")).strip() or None
+        status = active_engine.switch_provider(provider_name, model=model)
+        orchestrator.provider = active_engine.provider
+        return jsonify({"active": status, "providers": active_engine.list_providers()})
+
+    @app.get("/api/tasks")
+    def api_tasks_list():
+        status_filter = request.args.get("status", "pending").strip().lower()
+        items = active_engine.task_manager.list_tasks(status=status_filter, limit=50)
+        return jsonify({"tasks": [asdict(t) for t in items]})
+
+    @app.post("/api/tasks")
+    def api_tasks_create():
+        payload = request.get_json(silent=True) or {}
+        try:
+            rec = active_engine.task_manager.create_task(
+                title=str(payload.get("title", "")),
+                description=str(payload.get("description", "")),
+                category=str(payload.get("category", "general")),
+                priority=str(payload.get("priority", "medium")),
+                due=str(payload.get("due", "")).strip() or None,
+                recurrence=str(payload.get("recurrence", "none")),
+            )
+            active_engine.event_bus.publish("task_updated", "ui", {"action": "created", "id": rec.id})
+            return jsonify({"task": asdict(rec)})
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/tasks/<int:task_id>/complete")
+    def api_tasks_complete(task_id: int):
+        rec = active_engine.task_manager.complete_task(task_id)
+        if rec is None:
+            return jsonify({"error": "Task not found."}), 404
+        active_engine.event_bus.publish("task_updated", "ui", {"action": "completed", "id": task_id})
+        return jsonify({"task": asdict(rec)})
+
+    @app.delete("/api/tasks/<int:task_id>")
+    def api_tasks_delete(task_id: int):
+        ok = active_engine.task_manager.delete_task(task_id)
+        return jsonify({"deleted": ok, "id": task_id})
+
+    @app.get("/api/reminders")
+    def api_reminders_list():
+        status_filter = request.args.get("status", "active").strip().lower()
+        items = active_engine.task_manager.list_reminders(status=status_filter, limit=50)
+        return jsonify({"reminders": [asdict(r) for r in items]})
+
+    @app.post("/api/reminders")
+    def api_reminders_create():
+        payload = request.get_json(silent=True) or {}
+        try:
+            rec = active_engine.task_manager.create_reminder(
+                message=str(payload.get("message", "")),
+                when=str(payload.get("when", "")),
+                recurrence=str(payload.get("recurrence", "none")),
+            )
+            active_engine.event_bus.publish("task_updated", "ui", {"action": "reminder_created", "id": rec.id})
+            return jsonify({"reminder": asdict(rec)})
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/reminders/<int:reminder_id>/snooze")
+    def api_reminders_snooze(reminder_id: int):
+        payload = request.get_json(silent=True) or {}
+        minutes = int(payload.get("minutes", 30))
+        rec = active_engine.task_manager.snooze_reminder(reminder_id, minutes=minutes)
+        if rec is None:
+            return jsonify({"error": "Reminder not found."}), 404
+        return jsonify({"reminder": asdict(rec)})
+
+    @app.post("/api/reminders/<int:reminder_id>/dismiss")
+    def api_reminders_dismiss(reminder_id: int):
+        ok = active_engine.task_manager.dismiss_reminder(reminder_id)
+        return jsonify({"dismissed": ok, "id": reminder_id})
+
+    @app.get("/api/summary/daily")
+    def api_daily_summary():
+        return jsonify({"summary_text": active_engine.task_manager.format_daily_summary_text()})
+
+    @app.get("/api/memory/episodes")
+    def api_memory_episodes():
+        query = request.args.get("q", "").strip()
+        days = request.args.get("days", default=30, type=int)
+        eps = active_engine.memory_store.search_episodes(query, days=days if days > 0 else None, limit=20)
+        return jsonify({"episodes": [asdict(e) for e in eps]})
+
+    @app.get("/api/memory/stats")
+    def api_memory_stats():
+        return jsonify(active_engine.memory_store.stats())
+
+    @app.post("/api/memory/consolidate")
+    def api_memory_consolidate():
+        return jsonify(active_engine.memory_store.consolidate())
 
     @app.get("/api/confirmations")
     def api_confirmations_list():
@@ -264,7 +409,8 @@ def create_workstation_app(
         sys_res = get_system_status()
         alerts = [asdict(a) for a in active_proactive.evaluate_once()]
         b_status = active_engine.brain_status()
-        mem_records = active_engine.memory_store.list_all(limit=500)
+        mem_stats = active_engine.memory_store.stats()
+        task_summary = active_engine.task_manager.daily_summary()
         return jsonify(
             {
                 "assistant_name": active_engine.assistant_name,
@@ -277,7 +423,11 @@ def create_workstation_app(
                 "brain_error": b_status["last_error"],
                 "conversation_turns": len(active_engine.context),
                 "memory_enabled": active_engine.memory_store.enabled,
-                "memory_count": len(mem_records),
+                "memory_count": mem_stats["memory_count"],
+                "episode_count": mem_stats["episode_count"],
+                "pending_tasks_count": task_summary["pending_count"],
+                "overdue_tasks_count": task_summary["overdue_count"],
+                "active_reminders_count": task_summary["active_reminders_count"],
                 "voice": active_voice.status(),
                 "vision": active_vision.status(),
                 "system": sys_res.data,

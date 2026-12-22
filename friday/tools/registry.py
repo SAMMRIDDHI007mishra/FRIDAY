@@ -9,6 +9,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
+from friday.events import EventBus
 from friday.tools.base import (
     PermissionLevel,
     ToolDefinition,
@@ -28,10 +29,12 @@ class ToolRegistry:
         self,
         confirmation_callback: ConfirmationCallback | None = None,
         history_limit: int = 100,
+        event_bus: EventBus | None = None,
     ) -> None:
         self._tools: dict[str, ToolDefinition] = {}
         self._confirmation_callback = confirmation_callback
         self._history: deque[ToolExecutionRecord] = deque(maxlen=history_limit)
+        self.event_bus = event_bus
 
     def set_confirmation_callback(self, callback: ConfirmationCallback | None) -> None:
         """Set or replace the interactive/UI confirmation callback."""
@@ -166,6 +169,12 @@ class ToolRegistry:
                 return result
 
         start = time.perf_counter()
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                "tool_requested",
+                "tools",
+                {"tool": tool.name, "permission": tool.permission.value, "arguments": dict(args)},
+            )
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(tool.handler, **args)
@@ -216,4 +225,17 @@ class ToolRegistry:
         self._history.append(
             ToolExecutionRecord.create(tool.name, tool.permission, args, True, final_result)
         )
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                "tool_completed",
+                "tools",
+                {
+                    "tool": tool.name,
+                    "permission": tool.permission.value,
+                    "success": final_result.success,
+                    "verified": final_result.verified,
+                    "duration_ms": final_result.duration_ms,
+                    "error": final_result.error,
+                },
+            )
         return final_result

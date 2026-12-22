@@ -109,14 +109,50 @@
     <!-- System Diagnostics & Proactive -->
     <section class="panel">
       <div class="panel-header">
-        <h2>System Diagnostics</h2>
+        <h2>System Diagnostics &amp; AI Brain</h2>
         <label class="toggle-label">
           <input type="checkbox" id="proactive-toggle" />
           Proactive Monitor
         </label>
       </div>
+      <div class="controls-row">
+        <select id="brain-provider-select" title="Switch AI Provider">
+          <option value="auto">Auto (Failover Chain)</option>
+          <option value="gemini">Gemini</option>
+          <option value="openai">OpenAI / Compatible</option>
+          <option value="ollama">Ollama (Local)</option>
+          <option value="offline">Offline Rules</option>
+        </select>
+        <input id="brain-model-input" type="text" placeholder="Optional model override" />
+        <button class="btn btn-primary" id="brain-switch-btn" type="button">Apply</button>
+      </div>
       <pre class="mono-box" id="diagnostics-box">Loading diagnostics...</pre>
       <div class="alerts-box" id="alerts-box"></div>
+    </section>
+
+    <!-- Tasks & Reminders -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2>Tasks &amp; Reminders</h2>
+        <button class="btn btn-muted" id="daily-summary-btn" type="button">Daily Summary</button>
+      </div>
+      <form class="controls-row" id="task-add-form">
+        <input id="task-title" type="text" placeholder="New task title..." required />
+        <input id="task-due" type="text" placeholder="Due (e.g. tomorrow 7pm)" />
+        <select id="task-priority">
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="urgent">urgent</option>
+          <option value="low">low</option>
+        </select>
+        <button class="btn btn-primary" type="submit">Add Task</button>
+      </form>
+      <form class="controls-row" id="reminder-add-form">
+        <input id="rem-msg" type="text" placeholder="Remind me to..." required />
+        <input id="rem-when" type="text" placeholder="When (e.g. in 30 minutes)" required />
+        <button class="btn btn-muted" type="submit">Set Reminder</button>
+      </form>
+      <div class="list-box" id="tasks-list"></div>
     </section>
 
     <!-- Physical Hardware HAL -->
@@ -142,11 +178,13 @@
     <!-- Memory Panel -->
     <section class="panel">
       <div class="panel-header">
-        <h2>Long-Term Memory</h2>
+        <h2>Semantic &amp; Episodic Memory</h2>
+        <button class="btn btn-muted" id="mem-consolidate-btn" type="button">Consolidate</button>
       </div>
       <form class="controls-row" id="memory-search-form">
-        <input id="memory-query" type="text" placeholder="Search memories..." />
+        <input id="memory-query" type="text" placeholder="Search memories or past chats..." />
         <button class="btn btn-muted" type="submit">Search</button>
+        <button class="btn btn-muted" id="episodes-btn" type="button">Past Chats</button>
       </form>
       <form class="controls-row" id="memory-add-form">
         <input id="mem-key" type="text" placeholder="Key (e.g. current project)" required />

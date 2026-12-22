@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,13 @@ def _sanitize_error(message: str, secret: str) -> str:
 def _is_model_unavailable_error(status_code: int | None, message: str) -> bool:
     msg = message.lower()
     return status_code == 404 or "no longer available" in msg or "not found" in msg
+
+
+def _is_transient_error(status_code: int | None, message: str) -> bool:
+    if status_code in (429, 500, 502, 503, 504):
+        return True
+    msg = message.lower()
+    return any(tok in msg for tok in ("timeout", "timed out", "temporarily unavailable", "rate limit", "overloaded"))
 
 
 class GeminiProvider(LLMProvider):
@@ -396,14 +405,96 @@ class GeminiProvider(LLMProvider):
             except LLMProviderError as exc:
                 last_exc = exc
                 status_code = getattr(exc, "status_code", None)
-                if _is_model_unavailable_error(status_code, str(exc)) and idx + 1 < len(models_to_try):
-                    logger.warning("Gemini model '%s' unavailable (%s); trying fallback.", candidate_model, exc)
+                if _is_transient_error(status_code, str(exc)) and self._transport is None:
+                    logger.warning("Transient Gemini error on '%s' (%s); retrying once.", candidate_model, exc)
+                    time.sleep(0.6)
+                    try:
+                        res = self._generate_via_sdk(candidate_model, messages, tools, temperature)
+                        self.connected = True
+                        self.last_error = None
+                        return res
+                    except LLMProviderError as retry_exc:
+                        last_exc = retry_exc
+                        status_code = getattr(retry_exc, "status_code", None)
+                if _is_model_unavailable_error(status_code, str(last_exc)) and idx + 1 < len(models_to_try):
+                    logger.warning("Gemini model '%s' unavailable (%s); trying fallback.", candidate_model, last_exc)
                     continue
                 self.connected = False
-                self.last_error = str(exc)
-                raise
+                self.last_error = str(last_exc)
+                raise last_exc from exc
 
         self.connected = False
         self.last_error = str(last_exc) if last_exc else "Gemini request failed."
         assert last_exc is not None
         raise last_exc
+
+    def generate_stream(
+        self,
+        messages: list[ChatMessage],
+        temperature: float = 0.7,
+    ) -> Iterator[str]:
+        """Yield text chunks incrementally using the official google-genai streaming API."""
+        if not self.is_available():
+            raise LLMProviderError("GEMINI_API_KEY is not configured.")
+        if self._transport is not None:
+            res = self.generate(messages, tools=None, temperature=temperature)
+            if res.text:
+                yield res.text
+            return
+
+        from google.genai import errors as genai_errors
+        from google.genai import types
+
+        client = self._get_sdk_client()
+        system_parts = [m.content for m in messages if m.role == "system" and m.content]
+        contents = [
+            types.Content(
+                role="model" if m.role == "assistant" else "user",
+                parts=[types.Part.from_text(text=m.content)],
+            )
+            for m in messages
+            if m.role in ("user", "assistant") and m.content
+        ]
+        config = types.GenerateContentConfig(
+            system_instruction="\n\n".join(system_parts) if system_parts else None,
+            temperature=temperature,
+        )
+
+        models_to_try = [self.model] + [m for m in FALLBACK_GEMINI_MODELS if m != self.model]
+        last_exc: Exception | None = None
+        for idx, candidate_model in enumerate(models_to_try):
+            emitted = False
+            try:
+                for chunk in client.models.generate_content_stream(
+                    model=candidate_model,
+                    contents=contents,
+                    config=config,
+                ):
+                    text = getattr(chunk, "text", None)
+                    if text:
+                        emitted = True
+                        yield str(text)
+                if idx > 0 and candidate_model != self.model:
+                    prev = self.model
+                    self.model = candidate_model
+                    self.model_notice = f"Configured model '{prev}' was unavailable; switched to '{candidate_model}'."
+                self.connected = True
+                self.last_error = None
+                return
+            except genai_errors.APIError as exc:
+                err_msg = _sanitize_error(str(exc.message or exc), self._api_key)
+                status = getattr(exc, "code", None)
+                last_exc = LLMProviderError(f"Gemini stream error ({status}): {err_msg}")
+                if not emitted and _is_model_unavailable_error(status, err_msg) and idx + 1 < len(models_to_try):
+                    continue
+                self.connected = False
+                self.last_error = str(last_exc)
+                raise last_exc from exc
+            except Exception as exc:  # noqa: BLE001
+                last_exc = LLMProviderError(_sanitize_error(f"Gemini stream failed: {exc}", self._api_key))
+                self.connected = False
+                self.last_error = str(last_exc)
+                raise last_exc from exc
+
+        if last_exc is not None:
+            raise last_exc

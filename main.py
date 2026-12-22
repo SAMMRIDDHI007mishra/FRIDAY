@@ -34,7 +34,7 @@ def cli_confirmation_prompt(tool: ToolDefinition, arguments: dict[str, Any]) -> 
     return answer in ("y", "yes")
 
 
-def _build_runtime_engine() -> tuple[FridayEngine, Any, Any]:
+def _build_runtime_engine(start_scheduler: bool = True) -> tuple[FridayEngine, Any, Any]:
     from friday.hardware import HardwareAbstractionLayer
     from friday.vision import VisionSubsystem
 
@@ -44,7 +44,9 @@ def _build_runtime_engine() -> tuple[FridayEngine, Any, Any]:
         confirmation_callback=cli_confirmation_prompt,
         vision=vision,
         hal=hal,
+        start_scheduler=start_scheduler,
     )
+    vision.event_bus = engine.event_bus
     return engine, vision, hal
 
 
@@ -133,6 +135,9 @@ def run_cli(engine: FridayEngine | None = None) -> None:
 
         if response.should_exit:
             break
+    if voice is not None:
+        voice.stop_listening()
+    active_engine.shutdown()
 
 
 def run_voice(mode_name: str = "push_to_talk") -> None:
@@ -210,6 +215,7 @@ def run_voice(mode_name: str = "push_to_talk") -> None:
     finally:
         voice.stop_listening()
         vision.stop_camera()
+        engine.shutdown()
 
 
 def run_web(host: str = "127.0.0.1", port: int = 5000) -> None:
@@ -221,7 +227,8 @@ def run_web(host: str = "127.0.0.1", port: int = 5000) -> None:
 
     vision = VisionSubsystem()
     hal = HardwareAbstractionLayer()
-    engine = FridayEngine(vision=vision, hal=hal)
+    engine = FridayEngine(vision=vision, hal=hal, start_scheduler=True)
+    vision.event_bus = engine.event_bus
     _print_brain_banner(engine)
     voice = VoiceSubsystem(engine=engine)
     if hasattr(voice.stt, "warmup"):
@@ -229,7 +236,11 @@ def run_web(host: str = "127.0.0.1", port: int = 5000) -> None:
 
     app = create_workstation_app(engine=engine, vision=vision, hal=hal, voice=voice)
     print(f"FRIDAY Workstation UI running at http://{host}:{port}")
-    app.run(host=host, port=port, debug=False, threaded=True)
+    try:
+        app.run(host=host, port=port, debug=False, threaded=True)
+    finally:
+        voice.stop_listening()
+        engine.shutdown()
 
 
 def main(argv: list[str] | None = None) -> None:

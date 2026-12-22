@@ -64,7 +64,7 @@ def test_energy_vad_distinguishes_silence_from_speech() -> None:
 def test_detect_wake_word_variants() -> None:
     assert detect_wake_word("Hey FRIDAY, what time is it?", "friday") == (True, "what time is it?")
     assert detect_wake_word("FRIDAY", "friday") == (True, "")
-    assert detect_wake_word("Good morning, FRIDAY.", "friday") == (True, "Good morning, FRIDAY.")
+    assert detect_wake_word("Good morning, FRIDAY.", "friday") == (True, "Good morning")
     assert detect_wake_word("what is the weather today", "friday") == (False, "")
 
 

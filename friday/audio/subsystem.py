@@ -18,6 +18,7 @@ from friday.audio.stt import AutoSTT, STTBackend
 from friday.audio.tts import TTSBackend, UnifiedWindowsTTS
 from friday.audio.vad import EnergyVAD, detect_wake_word
 from friday.engine import FridayEngine
+from friday.events import EventBus
 from friday.models import EngineResponse
 
 logger = logging.getLogger(__name__)
@@ -72,8 +73,10 @@ class VoiceSubsystem:
         tts: TTSBackend | None = None,
         config: VoiceConfig | None = None,
         on_transcript: Callable[[str, EngineResponse | None], None] | None = None,
+        event_bus: EventBus | None = None,
     ) -> None:
         self.engine = engine
+        self.event_bus = event_bus or getattr(engine, "event_bus", None)
         self.config = config or VoiceConfig(wake_word=engine.assistant_name.lower())
         self.stt: STTBackend = stt or AutoSTT()
         self.tts: TTSBackend = tts or UnifiedWindowsTTS(
@@ -190,7 +193,10 @@ class VoiceSubsystem:
 
     def interrupt_speech(self) -> None:
         """Immediately stop FRIDAY's current spoken response."""
+        was_speaking = self.tts.is_speaking()
         self.tts.stop()
+        if was_speaking and self.event_bus is not None:
+            self.event_bus.publish("speech_interrupted", "voice", {})
 
     def speak_reply(self, text: str, blocking: bool = False) -> None:
         """Speak text aloud if spoken replies are enabled, tracking start time for barge-in guard."""
@@ -218,6 +224,9 @@ class VoiceSubsystem:
             if not transcript:
                 return "", None
 
+            if self.event_bus is not None:
+                self.event_bus.publish("speech_received", "voice", {"transcript": transcript, "mode": self.mode.value})
+
             command_text = transcript
             if self.mode == VoiceMode.WAKE_WORD:
                 triggered, extracted = detect_wake_word(transcript, wake_word=self.config.wake_word)
@@ -225,11 +234,17 @@ class VoiceSubsystem:
                     if self.on_transcript is not None:
                         self.on_transcript(transcript, None)
                     return transcript, None
+                if self.event_bus is not None:
+                    self.event_bus.publish(
+                        "wake_word_detected",
+                        "voice",
+                        {"wake_word": self.config.wake_word, "transcript": transcript, "command": extracted},
+                    )
                 command_text = extracted or "hello"
 
             # Natural interruption: stop previous speech before replying.
             if self.tts.is_speaking():
-                self.tts.stop()
+                self.interrupt_speech()
 
             response = self.engine.process_command(command_text)
             if speak_reply and self.config.speak_replies and response.text:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -113,3 +115,38 @@ class OllamaProvider(LLMProvider):
             provider=self.name,
             model=self.model,
         )
+
+    def generate_stream(
+        self,
+        messages: list[ChatMessage],
+        temperature: float = 0.7,
+    ) -> Iterator[str]:
+        formatted_messages = [
+            {"role": msg.role, "content": msg.content}
+            for msg in messages
+            if msg.role in ("system", "user", "assistant")
+        ]
+        payload = {
+            "model": self.model,
+            "messages": formatted_messages,
+            "stream": True,
+            "options": {"temperature": temperature},
+        }
+        try:
+            with httpx.Client(timeout=self.timeout_seconds, transport=self._transport) as client:
+                with client.stream("POST", f"{self.base_url}/api/chat", json=payload) as response:
+                    if response.status_code >= 400:
+                        raise LLMProviderError(f"Ollama stream error ({response.status_code})")
+                    for line in response.iter_lines():
+                        if not line:
+                            continue
+                        try:
+                            data = json.loads(line)
+                        except ValueError:
+                            continue
+                        chunk = (data.get("message") or {}).get("content")
+                        if chunk:
+                            yield str(chunk)
+        except httpx.HTTPError as exc:
+            self.last_error = f"Ollama stream failed: {exc}"
+            raise LLMProviderError(self.last_error) from exc

@@ -9,6 +9,7 @@ import psutil
 
 from friday.hardware.hal import HardwareAbstractionLayer
 from friday.memory.store import MemoryStore
+from friday.tasks.manager import TaskManager, format_local_time
 from friday.tools.registry import ToolRegistry
 
 
@@ -30,12 +31,14 @@ class ProactiveMonitor:
         store: MemoryStore,
         registry: ToolRegistry,
         hal: HardwareAbstractionLayer | None = None,
+        task_manager: TaskManager | None = None,
         enabled: bool = False,
         low_battery_threshold: int = 20,
     ) -> None:
         self.store = store
         self.registry = registry
         self.hal = hal
+        self.task_manager = task_manager
         # Strictly opt-in by default
         self.enabled = enabled
         self.low_battery_threshold = low_battery_threshold
@@ -82,16 +85,39 @@ class ProactiveMonitor:
                 )
 
         if self.rules_enabled.get("pending_tasks", False):
-            tasks = self.store.list_all(category="tasks", limit=5)
-            if tasks:
-                alerts.append(
-                    ProactiveAlert(
-                        rule="pending_tasks",
-                        severity="info",
-                        message=f"You have {len(tasks)} active task(s) saved in memory (latest: '{tasks[0].key}').",
-                        timestamp=now,
+            if self.task_manager is not None:
+                summary = self.task_manager.daily_summary()
+                if summary["overdue_count"] > 0:
+                    first = summary["overdue"][0]
+                    alerts.append(
+                        ProactiveAlert(
+                            rule="pending_tasks",
+                            severity="warning",
+                            message=f"{summary['overdue_count']} overdue task(s): '{first.title}' (was due {format_local_time(first.due_at)}).",
+                            timestamp=now,
+                        )
                     )
-                )
+                elif summary["due_soon_count"] > 0:
+                    first = summary["due_soon"][0]
+                    alerts.append(
+                        ProactiveAlert(
+                            rule="pending_tasks",
+                            severity="info",
+                            message=f"{summary['due_soon_count']} upcoming deadline(s): '{first.title}' due {format_local_time(first.due_at)}.",
+                            timestamp=now,
+                        )
+                    )
+            else:
+                tasks = self.store.list_all(category="tasks", limit=5)
+                if tasks:
+                    alerts.append(
+                        ProactiveAlert(
+                            rule="pending_tasks",
+                            severity="info",
+                            message=f"You have {len(tasks)} active task(s) saved in memory (latest: '{tasks[0].key}').",
+                            timestamp=now,
+                        )
+                    )
 
         if self.rules_enabled.get("tool_failures", False):
             recent = self.registry.history()[-5:]

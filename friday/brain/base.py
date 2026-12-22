@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -65,6 +66,16 @@ class LLMProvider(ABC):
         temperature: float = 0.7,
     ) -> BrainResponse:
         """Generate a response (and optional tool calls) from conversation messages."""
+
+    def generate_stream(
+        self,
+        messages: list[ChatMessage],
+        temperature: float = 0.7,
+    ) -> Iterator[str]:
+        """Yield incremental response text chunks (defaults to single non-streaming call)."""
+        res = self.generate(messages, tools=None, temperature=temperature)
+        if res.text:
+            yield res.text
 
     def status_info(self) -> dict[str, Any]:
         """Return safe diagnostic status for this provider (never includes secrets)."""

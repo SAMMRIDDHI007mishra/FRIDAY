@@ -28,9 +28,13 @@ const serialPortSelect = document.getElementById("serial-port-select");
 const hwDeviceIdInput = document.getElementById("hw-device-id");
 const memoryList = document.getElementById("memory-list");
 const toolsList = document.getElementById("tools-list");
+const tasksList = document.getElementById("tasks-list");
+const brainProviderSelect = document.getElementById("brain-provider-select");
+const brainModelInput = document.getElementById("brain-model-input");
 
 let visionTimer = null;
 let lastEventSeq = 0;
+let lastBusSeq = 0;
 let pttRecording = false;
 let voiceControlsHydrated = false;
 
@@ -129,8 +133,11 @@ function renderConfirmations(items) {
 
 async function pollEvents() {
   try {
-    const data = await fetchJson(`/api/events?since=${lastEventSeq}`);
+    const data = await fetchJson(`/api/events?since=${lastEventSeq}&bus_since=${lastBusSeq}`);
     lastEventSeq = data.latest_seq;
+    if (typeof data.latest_bus_seq === "number") {
+      lastBusSeq = data.latest_bus_seq;
+    }
     for (const ev of data.events) {
       const meta = ev.tools_used && ev.tools_used.length
         ? `${ev.source} | tools: ${ev.tools_used.join(", ")}`
@@ -140,6 +147,15 @@ async function pollEvents() {
         lastIntent.textContent = `Intent: ${ev.intent} (${ev.provider || "rules"})`;
         refreshTools();
         refreshMemories(document.getElementById("memory-query").value.trim());
+      }
+    }
+    for (const sev of data.system_events || []) {
+      if (sev.event_type === "task_updated" || sev.event_type === "reminder_triggered") {
+        refreshTasks();
+      } else if (sev.event_type === "memory_updated") {
+        refreshMemories(document.getElementById("memory-query").value.trim());
+      } else if (sev.event_type === "brain_error" || sev.event_type === "brain_switched") {
+        refreshDiagnostics();
       }
     }
     if (data.voice) renderVoiceSummary(data.voice);
@@ -168,7 +184,8 @@ async function refreshDiagnostics() {
     const lines = [
       data.system_text,
       `Brain: ${brain.provider || data.brain_provider} | Connected: ${Boolean(data.brain_connected)} | Model: ${data.brain_model || "none"}`,
-      `Conversation Context: ${data.conversation_turns ?? 0} message(s) | Memory: ${data.memory_count ?? 0} stored (${data.memory_enabled ? "enabled" : "disabled"})`,
+      `Context: ${data.conversation_turns ?? 0} turns | Memories: ${data.memory_count ?? 0} | Episodes: ${data.episode_count ?? 0}`,
+      `Tasks: ${data.pending_tasks_count ?? 0} pending (${data.overdue_tasks_count ?? 0} overdue) | Reminders: ${data.active_reminders_count ?? 0} active`,
     ];
     if (brain.notice) lines.push(`Model Notice: ${brain.notice}`);
     if (data.brain_error) lines.push(`Brain Error: ${data.brain_error}`);
@@ -367,27 +384,143 @@ async function pushVoiceConfig() {
   renderVoiceSummary(status);
 }
 
+async function refreshTasks() {
+  if (!tasksList) return;
+  try {
+    const [tData, rData] = await Promise.all([
+      fetchJson("/api/tasks?status=pending"),
+      fetchJson("/api/reminders?status=active"),
+    ]);
+    tasksList.innerHTML = "";
+    const hasItems = (tData.tasks && tData.tasks.length) || (rData.reminders && rData.reminders.length);
+    if (!hasItems) {
+      tasksList.textContent = "No pending tasks or active reminders.";
+      return;
+    }
+    for (const t of tData.tasks || []) {
+      const row = document.createElement("div");
+      row.className = "list-item";
+      const dueStr = t.due_at ? ` | due ${t.due_at.slice(0, 16).replace("T", " ")} UTC` : "";
+      const span = document.createElement("span");
+      span.textContent = `[TASK #${t.id} ${t.priority}] ${t.title}${dueStr}`;
+      const doneBtn = document.createElement("button");
+      doneBtn.className = "btn btn-primary";
+      doneBtn.textContent = "Done";
+      doneBtn.addEventListener("click", async () => {
+        await fetchJson(`/api/tasks/${t.id}/complete`, { method: "POST" });
+        refreshTasks();
+        refreshDiagnostics();
+      });
+      row.appendChild(span);
+      row.appendChild(doneBtn);
+      tasksList.appendChild(row);
+    }
+    for (const r of rData.reminders || []) {
+      const row = document.createElement("div");
+      row.className = "list-item";
+      const span = document.createElement("span");
+      span.textContent = `[REM #${r.id}] ${r.message} (${r.remind_at.slice(0, 16).replace("T", " ")} UTC)`;
+      const btns = document.createElement("div");
+      const snzBtn = document.createElement("button");
+      snzBtn.className = "btn btn-muted";
+      snzBtn.textContent = "+30m";
+      snzBtn.addEventListener("click", async () => {
+        await fetchJson(`/api/reminders/${r.id}/snooze`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ minutes: 30 }),
+        });
+        refreshTasks();
+      });
+      const disBtn = document.createElement("button");
+      disBtn.className = "btn btn-muted";
+      disBtn.textContent = "Dismiss";
+      disBtn.addEventListener("click", async () => {
+        await fetchJson(`/api/reminders/${r.id}/dismiss`, { method: "POST" });
+        refreshTasks();
+        refreshDiagnostics();
+      });
+      btns.appendChild(snzBtn);
+      btns.appendChild(disBtn);
+      row.appendChild(span);
+      row.appendChild(btns);
+      tasksList.appendChild(row);
+    }
+  } catch (err) {
+    tasksList.textContent = `Tasks unavailable: ${err.message}`;
+  }
+}
+
+async function refreshEpisodes(query = "") {
+  try {
+    const data = await fetchJson(`/api/memory/episodes?q=${encodeURIComponent(query)}`);
+    memoryList.innerHTML = "";
+    if (!data.episodes.length) {
+      memoryList.textContent = "No matching past conversations.";
+      return;
+    }
+    for (const ep of data.episodes) {
+      const row = document.createElement("div");
+      row.className = "list-item";
+      row.textContent = `[${ep.created_at.slice(0, 16).replace("T", " ")} ${ep.role}] ${ep.content}`;
+      memoryList.appendChild(row);
+    }
+  } catch (err) {
+    memoryList.textContent = `Episodes unavailable: ${err.message}`;
+  }
+}
+
 chatForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const msg = chatInput.value.trim();
   if (!msg) return;
   appendMessage("user", msg);
   chatInput.value = "";
+  const streamDiv = document.createElement("div");
+  streamDiv.className = "msg msg-assistant";
+  streamDiv.textContent = "...";
+  chatLog.appendChild(streamDiv);
+  chatLog.scrollTop = chatLog.scrollHeight;
+  let streamed = "";
   try {
-    const res = await fetchJson("/api/chat", {
+    const res = await fetch("/api/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: msg }),
     });
-    const toolsText = res.tools_used.length ? `tools: ${res.tools_used.join(", ")}` : "";
-    const modelLabel = res.model ? ` / ${res.model}` : "";
-    lastIntent.textContent = `Intent: ${res.intent} (${res.provider}${modelLabel})`;
-    appendMessage("assistant", res.text, toolsText);
+    if (!res.ok || !res.body) {
+      throw new Error(`Request failed (${res.status})`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() || "";
+      for (const part of parts) {
+        if (!part.startsWith("data:")) continue;
+        const payload = JSON.parse(part.slice(5).trim());
+        if (payload.type === "token") {
+          streamed += payload.token;
+          streamDiv.textContent = streamed;
+          chatLog.scrollTop = chatLog.scrollHeight;
+        } else if (payload.type === "done") {
+          const tools = payload.tools_used && payload.tools_used.length ? `\n[tools: ${payload.tools_used.join(", ")}]` : "";
+          const modelLabel = payload.model ? ` / ${payload.model}` : "";
+          streamDiv.textContent = `${payload.text}${tools}`;
+          lastIntent.textContent = `Intent: ${payload.intent} (${payload.provider}${modelLabel})`;
+        }
+      }
+    }
     refreshDiagnostics();
     refreshTools();
+    refreshTasks();
     refreshMemories(document.getElementById("memory-query").value.trim());
   } catch (err) {
-    appendMessage("assistant", `Error: ${err.message}`);
+    streamDiv.textContent = `Error: ${err.message}`;
   }
 });
 
@@ -575,8 +708,84 @@ document.getElementById("memory-add-form").addEventListener("submit", async (e) 
   }
 });
 
+document.getElementById("brain-switch-btn").addEventListener("click", async () => {
+  try {
+    await fetchJson("/api/brain/switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: brainProviderSelect.value,
+        model: brainModelInput.value.trim() || null,
+      }),
+    });
+    refreshDiagnostics();
+  } catch (err) {
+    appendMessage("assistant", `Brain switch error: ${err.message}`);
+  }
+});
+
+document.getElementById("task-add-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const title = document.getElementById("task-title").value.trim();
+  const due = document.getElementById("task-due").value.trim();
+  const priority = document.getElementById("task-priority").value;
+  try {
+    await fetchJson("/api/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, due, priority }),
+    });
+    document.getElementById("task-title").value = "";
+    document.getElementById("task-due").value = "";
+    refreshTasks();
+    refreshDiagnostics();
+  } catch (err) {
+    appendMessage("assistant", `Task error: ${err.message}`);
+  }
+});
+
+document.getElementById("reminder-add-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const message = document.getElementById("rem-msg").value.trim();
+  const when = document.getElementById("rem-when").value.trim();
+  try {
+    await fetchJson("/api/reminders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message, when }),
+    });
+    document.getElementById("rem-msg").value = "";
+    document.getElementById("rem-when").value = "";
+    refreshTasks();
+    refreshDiagnostics();
+  } catch (err) {
+    appendMessage("assistant", `Reminder error: ${err.message}`);
+  }
+});
+
+document.getElementById("daily-summary-btn").addEventListener("click", async () => {
+  try {
+    const data = await fetchJson("/api/summary/daily");
+    appendMessage("assistant", data.summary_text, "daily summary");
+  } catch (err) {
+    appendMessage("assistant", `Summary error: ${err.message}`);
+  }
+});
+
+document.getElementById("episodes-btn").addEventListener("click", () => {
+  refreshEpisodes(document.getElementById("memory-query").value.trim());
+});
+
+document.getElementById("mem-consolidate-btn").addEventListener("click", async () => {
+  const res = await fetchJson("/api/memory/consolidate", { method: "POST" });
+  appendMessage("assistant", `Memory consolidated: scanned ${res.scanned}, removed ${res.removed_duplicates} duplicate(s), ${res.remaining} remaining.`);
+  refreshMemories(document.getElementById("memory-query").value.trim());
+  refreshDiagnostics();
+});
+
 refreshDiagnostics();
 refreshTools();
+refreshTasks();
 refreshMemories();
 refreshVoiceAndHardware();
 refreshVisionStatus(true);

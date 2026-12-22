@@ -41,23 +41,31 @@ class EnergyVAD:
 
 
 def detect_wake_word(transcript: str, wake_word: str = "friday") -> tuple[bool, str]:
-    """Check whether transcript addresses the wake word and extract the trailing command."""
+    """Match an intentional wake phrase (preventing accidental mid-sentence matches like 'meeting on Friday')."""
     text = transcript.strip()
     if not text:
         return False, ""
 
     escaped = re.escape(wake_word.strip())
-    pattern = re.compile(
-        rf"^(?:(?:hey|ok|okay|hi)[\s,]+)?{escaped}[\s,!.:;?-]*(.*)$",
+    # 1. Leading wake phrase: "Hey FRIDAY, ...", "OK FRIDAY ...", "FRIDAY, ..."
+    leading = re.compile(
+        rf"^(?:(?:hey|ok|okay|hi|yo|hello)[\s,]+)?{escaped}(?:[\s,!.:;?-]+(.*)|$)",
         re.IGNORECASE,
     )
-    match = pattern.match(text)
+    match = leading.match(text)
     if match:
-        return True, match.group(1).strip()
+        return True, (match.group(1) or "").strip()
 
-    # Also match wake word anywhere as a standalone word (e.g. "Good morning, FRIDAY")
-    word_pattern = re.compile(rf"\b{escaped}\b", re.IGNORECASE)
-    if word_pattern.search(text):
-        return True, text
+    # 2. Trailing direct address: "What time is it, FRIDAY?"
+    trailing = re.compile(rf"^(.*?)[\s,]+{escaped}[.!?]*$", re.IGNORECASE)
+    t_match = trailing.match(text)
+    if t_match and t_match.group(1).strip():
+        return True, t_match.group(1).strip()
+
+    # 3. Explicitly prefixed wake phrase anywhere: "... hey friday ..."
+    prefixed = re.compile(rf"\b(?:hey|ok|okay|hi)[\s,]+{escaped}\b[\s,!.:;?-]*(.*)", re.IGNORECASE)
+    p_match = prefixed.search(text)
+    if p_match:
+        return True, (p_match.group(1) or "").strip()
 
     return False, ""

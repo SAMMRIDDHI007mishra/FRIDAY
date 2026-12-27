@@ -7,6 +7,12 @@ pytest>=8.0.0
 # OS & document tools
 psutil>=6.0.0
 pypdf>=5.0.0
+pillow>=10.0.0
+
+# Calendar, briefing and MCP integrations
+python-dateutil>=2.8.2
+tzdata>=2024.1
+mcp>=1.9.0
 
 # Real-time voice subsystem (Windows App-Control compatible)
 numpy>=2.0.0

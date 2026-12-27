@@ -1,250 +1,254 @@
+{% macro icon(name) %}<svg class="icon" aria-hidden="true"><use href="#i-{{ name }}" /></svg>{% endmacro %}
+{% macro dock_item(view, label, name) %}<button class="dock-item" type="button" data-view="{{ view }}" aria-expanded="false" aria-controls="panel">{{ icon(name) }}<span>{{ label }}</span></button>{% endmacro %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#ecdfea" />
   <title>{{ assistant_name }}</title>
+  <link rel="icon" href="{{ url_for('static', filename='icon.svg') }}" type="image/svg+xml" />
+  <link rel="preload" href="{{ url_for('static', filename='fonts/google-sans-flex.woff2') }}" as="font" type="font/woff2" crossorigin />
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}" />
+  <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
+  <script type="module" src="{{ url_for('static', filename='js/app.js') }}"></script>
 </head>
-<body>
+<body data-assistant="{{ assistant_name }}" data-user="{{ user_name }}">
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-today" viewBox="0 0 24 24"><path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v11.5A1.5 1.5 0 0 1 19 20H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5ZM8 3.5v4M16 3.5v4M8.5 14l2.4 2.4 4.6-4.9" /></symbol>
+      <symbol id="i-memory" viewBox="0 0 24 24"><path d="M6.5 3.5h11A1.5 1.5 0 0 1 19 5v15.5l-7-4.2-7 4.2V5a1.5 1.5 0 0 1 1.5-1.5ZM9 8h6M9 11.5h4" /></symbol>
+      <symbol id="i-vision" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" /><circle cx="12" cy="12" r="3" /></symbol>
+      <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l2.8-7.5 4.4 15L17 12h4" /></symbol>
+      <symbol id="i-devices" viewBox="0 0 24 24"><path d="M7 7h10v10H7zM10 3.5V7M14 3.5V7M10 17v3.5M14 17v3.5M3.5 10H7M3.5 14H7M17 10h3.5M17 14h3.5" /></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7.5h9M17 7.5h3M4 16.5h3M11 16.5h9" /><circle cx="15" cy="7.5" r="2" /><circle cx="9" cy="16.5" r="2" /></symbol>
+      <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11.5" rx="3" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3" /></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19.5v-15M5.5 11 12 4.5l6.5 6.5" /></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11M17.5 6.5l-11 11" /></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5.5 12.5 4.3 4.3 8.7-9.3" /></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12.5h9.4L17.5 7M10.3 10.5v5.5M13.7 10.5v5.5" /></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2" /><path d="M15.5 8.5v-2a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" /></symbol>
+      <symbol id="i-retry" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3L19.5 9M19.5 4.5V9H15" /></symbol>
+      <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6.5 16.5V11a5.5 5.5 0 0 1 11 0v5.5l1.5 1.5H5l1.5-1.5ZM10 20.5h4" /></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M7 3.5h7l4.5 4.5v11a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5ZM14 3.5V8h4.5M9 12.5h6M9 16h4" /></symbol>
+      <symbol id="i-new" viewBox="0 0 24 24"><path d="M12 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V12M10 14l.6-3L18 3.6a1.6 1.6 0 0 1 2.4 2.4L13 13.4 10 14Z" /></symbol>
+      <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9.5 6 6 6-6" /></symbol>
+      <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4 21 19.5H3L12 4ZM12 10v4.5M12 17v.2" /></symbol>
+      <symbol id="i-place" viewBox="0 0 24 24"><path d="M3.5 17.5h17M7 17.5a5 5 0 0 1 10 0M12 6v3M4.8 10.3l2 1.7M19.2 10.3l-2 1.7" /></symbol>
+    </defs>
+  </svg>
+
+  <a class="skip" href="#chat-input">Skip to message box</a>
+
   <header class="topbar">
-    <div class="topbar-left">
-      <span class="status-dot" id="brain-dot"></span>
-      <span class="brand-name">{{ assistant_name }}</span>
-      <span class="pill" id="brain-badge">Connecting…</span>
-      <span class="pill" id="voice-state-badge">Voice idle</span>
+    <div class="brand">
+      <strong>{{ assistant_name }}</strong>
+      <button class="brain" id="brain" type="button" data-state="checking"><i></i><span>Connecting</span></button>
     </div>
-    <div class="topbar-right">
-      <span class="pill pill-subtle" id="camera-indicator">Camera off</span>
-      <button class="btn btn-ghost btn-sm" id="settings-toggle-btn" type="button">Settings</button>
-      <button class="btn btn-danger btn-sm" id="estop-btn" type="button" title="Latch hardware emergency stop">ESTOP</button>
+    <div class="topbar-end">
+      <button class="icon-btn" id="new-chat" type="button" aria-label="Start a new chat" title="New chat" hidden>{{ icon("new") }}</button>
+      <button class="search-btn" id="open-palette" type="button" aria-label="Search and commands">{{ icon("search") }}<kbd>Ctrl K</kbd></button>
+      <button class="stop-btn" id="estop-btn" type="button" title="Immediately stop all connected hardware">Stop devices</button>
     </div>
   </header>
 
-  <div class="confirm-banner" id="confirm-banner" hidden></div>
+  <button class="presence" id="presence" type="button" aria-label="Talk to {{ assistant_name }}"><canvas aria-hidden="true"></canvas></button>
 
-  <div class="shell">
-    <!-- Left Compact System Sidebar + Camera -->
-    <aside class="sidebar">
-      <section class="sb-section">
-        <div class="sb-title">System</div>
-        <div class="stat-list">
-          <div class="stat-row"><span>AI Model</span><strong id="sb-brain">—</strong></div>
-          <div class="stat-row"><span>Memory</span><strong id="sb-memory">—</strong></div>
-          <div class="stat-row"><span>Voice</span><strong id="sb-voice">Idle</strong></div>
-          <div class="stat-row"><span>Hardware</span><strong id="sb-hardware">None</strong></div>
-          <div class="stat-row"><span>CPU / RAM</span><strong id="sb-perf">—</strong></div>
-          <div class="stat-row"><span>Battery</span><strong id="sb-battery">—</strong></div>
-        </div>
-        <div class="alerts-box" id="alerts-box" hidden></div>
+  <nav class="dock" id="dock" aria-label="Panels">
+    <span class="dock-blob" aria-hidden="true"></span>
+    {{ dock_item("today", "Today", "today") }}
+    {{ dock_item("memory", "Memory", "memory") }}
+    {{ dock_item("vision", "Vision", "vision") }}
+    {{ dock_item("activity", "Activity", "activity") }}
+    {{ dock_item("devices", "Devices", "devices") }}
+    {{ dock_item("settings", "Settings", "settings") }}
+  </nav>
+
+  <main class="stage" id="stage">
+    <div class="notice" id="notice" role="status" hidden></div>
+    <div class="scroller" id="scroller">
+      <section class="welcome" id="welcome">
+        <h1 id="greeting">Hello, {{ user_name }}</h1>
+        <div class="glance" id="glance"></div>
+        <div class="starters" id="starters"></div>
+      </section>
+      <div class="chat" id="chat-log" role="log" aria-label="Conversation"></div>
+    </div>
+
+    <div class="deck">
+      <button class="jump" id="jump" type="button" aria-label="Jump to latest message" hidden>{{ icon("down") }}</button>
+      <div class="approvals" id="approvals" aria-live="assertive"></div>
+      <p class="live-line" id="live-line" aria-live="polite"></p>
+      <form class="composer" id="chat-form">
+        <button class="icon-btn" id="attach" type="button" aria-label="Add a file" title="Add a file">{{ icon("plus") }}</button>
+        <textarea id="chat-input" rows="1" placeholder="Message {{ assistant_name }}" aria-label="Message {{ assistant_name }}" autocomplete="off" enterkeyhint="send"></textarea>
+        <button class="act" id="act" type="submit" data-mode="mic" aria-label="Talk">
+          {{ icon("mic") }}{{ icon("send") }}{{ icon("stop") }}
+        </button>
+        <input type="file" id="file-input" multiple hidden />
+      </form>
+    </div>
+  </main>
+
+  <div class="scrim" id="scrim"></div>
+  <aside class="panel" id="panel" aria-label="Panel" inert>
+    <div class="grabber" id="grabber" aria-hidden="true"></div>
+    <header class="panel-head">
+      <h2 id="panel-title" tabindex="-1">Today</h2>
+      <button class="icon-btn" id="panel-close" type="button" aria-label="Close panel">{{ icon("close") }}</button>
+    </header>
+
+    <div class="panel-body">
+      <section class="view" data-title="Today" id="view-today" hidden>
+        <form class="quick" id="quick-add">
+          <div class="seg" role="radiogroup" aria-label="Type">
+            <label><input type="radio" name="kind" value="task" checked /><span>Task</span></label>
+            <label><input type="radio" name="kind" value="reminder" /><span>Reminder</span></label>
+          </div>
+          <input id="quick-title" type="text" placeholder="What needs doing?" aria-label="Title" required maxlength="300" />
+          <div class="quick-more">
+            <input id="quick-when" type="text" placeholder="When? Try “in 30m” or “friday 5pm”" aria-label="When" />
+            <select id="quick-priority" aria-label="Priority">
+              <option value="low">Low</option><option value="medium" selected>Normal</option><option value="high">High</option><option value="urgent">Urgent</option>
+            </select>
+            <select id="quick-repeat" aria-label="Repeat">
+              <option value="none">Once</option><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option>
+            </select>
+            <button class="btn btn-main" type="submit">Add</button>
+          </div>
+        </form>
+        <div id="alerts" class="alerts"></div>
+        <div id="agenda"></div>
+        <h3>Tasks</h3>
+        <ul class="list" id="tasks" data-empty="No open tasks. Add one above, or just tell {{ assistant_name }}."></ul>
+        <h3>Reminders</h3>
+        <ul class="list" id="reminders" data-empty="No reminders set."></ul>
       </section>
 
-      <section class="sb-section sb-camera">
-        <div class="sb-head">
-          <span class="sb-title">Camera</span>
-          <div class="btn-group">
-            <button class="btn btn-ghost btn-xs" id="cam-start-btn" type="button">On</button>
-            <button class="btn btn-ghost btn-xs" id="cam-stop-btn" type="button">Off</button>
-          </div>
+      <section class="view" data-title="Memory" id="view-memory" hidden>
+        <div class="seg seg-wide" role="radiogroup" aria-label="Show">
+          <label><input type="radio" name="mem" value="facts" checked /><span>Facts</span></label>
+          <label><input type="radio" name="mem" value="files" /><span>Files</span></label>
+          <label><input type="radio" name="mem" value="chats" /><span>Past chats</span></label>
         </div>
-        <div class="cam-box">
-          <img id="vision-preview" alt="Local camera preview" hidden />
-          <div class="cam-empty" id="cam-empty">Off for privacy</div>
+        <div data-mem="facts">
+          <input id="memory-query" type="search" placeholder="Search what {{ assistant_name }} knows" aria-label="Search memory" />
+          <details class="fold"><summary>{{ icon("plus") }}Add a fact</summary>
+            <form id="memory-form" class="stack">
+              <input id="mem-key" placeholder="About (e.g. exam board)" aria-label="About" required maxlength="120" />
+              <input id="mem-value" placeholder="What to remember" aria-label="What to remember" required maxlength="2000" />
+              <button class="btn btn-main" type="submit">Remember</button>
+            </form>
+          </details>
+          <ul class="list" id="memories" data-empty="Nothing here yet. Say “remember that…” in chat, or add a fact above."></ul>
+          <button class="btn btn-plain" id="consolidate" type="button">Merge duplicates</button>
         </div>
-        <p class="cam-desc" id="vision-notes">Enable the camera to analyze objects or expressions locally.</p>
-        <div class="cam-actions">
-          <button class="btn btn-subtle btn-xs" id="cam-describe-btn" type="button">Scene</button>
-          <button class="btn btn-subtle btn-xs" id="cam-held-btn" type="button">Held item</button>
-          <button class="btn btn-subtle btn-xs" id="cam-expr-btn" type="button">Expression</button>
+        <div data-mem="files" hidden>
+          <button class="drop" id="add-files" type="button">{{ icon("file") }}<b>Add files</b><span>PDF, Word, text or code, up to 25 MB. They stay on this computer; passages you ask about go to your AI model.</span></button>
+          <ul class="list" id="documents" data-empty="No files yet. Drop your notes anywhere in this window."></ul>
+        </div>
+        <div data-mem="chats" hidden>
+          <input id="episode-query" type="search" placeholder="Search past chats" aria-label="Search past chats" />
+          <ul class="list" id="episodes" data-empty="No matching chats in the last 30 days."></ul>
         </div>
       </section>
 
-      <div class="sb-footer">
-        <span class="muted">{{ user_name }} · {{ personality }}</span>
-      </div>
-    </aside>
-
-    <!-- Main Conversation Workspace -->
-    <main class="workspace">
-      <div class="chat-scroll" id="chat-log">
-        <div class="welcome" id="welcome-msg">
-          <div class="welcome-title">{{ assistant_name }} is ready</div>
-          <div class="welcome-sub">Ask a question, speak via mic, manage tasks, or analyze what’s in view.</div>
+      <section class="view" data-title="Vision" id="view-vision" hidden>
+        <div class="camera" id="camera" data-on="false">
+          <img id="vision-preview" alt="Live camera preview" hidden />
+          <div class="camera-off">{{ icon("vision") }}<p>The camera is off. Video is analysed on this computer and never recorded.</p></div>
         </div>
-      </div>
-
-      <div class="composer-wrap">
-        <div class="mic-bar" id="mic-bar" hidden>
-          <span class="mic-dot"></span>
-          <span id="mic-bar-label">Listening…</span>
-          <div class="level-track"><div class="level-fill" id="mic-level-bar"></div></div>
+        <button class="btn btn-main btn-wide" id="cam-toggle" type="button">Turn camera on</button>
+        <p class="note" id="vision-notes" aria-live="polite"></p>
+        <div class="row" id="vision-asks">
+          <button class="btn" type="button" data-focus="general">Describe the scene</button>
+          <button class="btn" type="button" data-focus="held_object">What am I holding?</button>
+          <button class="btn" type="button" data-focus="expression">Read my expression</button>
         </div>
-        <form class="composer" id="chat-form">
-          <button class="btn btn-icon" id="ptt-btn" type="button" title="Push to talk">Mic</button>
-          <input id="chat-input" type="text" placeholder="Message {{ assistant_name }}…" autocomplete="off" />
-          <button class="btn btn-ghost btn-sm" id="voice-interrupt-btn" type="button" title="Stop speaking">Stop</button>
-          <button class="btn btn-accent btn-sm" type="submit">Send</button>
+      </section>
+
+      <section class="view" data-title="Activity" id="view-activity" hidden>
+        <dl class="vitals" id="vitals"></dl>
+        <h3>Recent actions</h3>
+        <ul class="list" id="history" data-empty="Actions {{ assistant_name }} takes will be listed here."></ul>
+        <div id="mcp-block" hidden><h3>Connected tools</h3><ul class="list" id="mcp"></ul></div>
+        <details class="fold"><summary>{{ icon("down") }}<span id="tools-count">All tools</span></summary><ul class="list" id="tools"></ul></details>
+      </section>
+
+      <section class="view" data-title="Devices" id="view-devices" hidden>
+        <ul class="list" id="devices" data-empty="No boards connected. Plug in an Arduino or ESP32 over USB, then connect it below."></ul>
+        <form class="stack" id="device-form">
+          <label class="field"><span>USB port</span><select id="serial-port"></select></label>
+          <label class="field"><span>Name</span><input id="device-id" value="desk_node" maxlength="60" /></label>
+          <button class="btn btn-main" type="submit">Connect board</button>
         </form>
-        <div class="composer-meta">
-          <span id="last-intent" class="muted">Ready</span>
-          <span id="voice-hint" class="muted"></span>
+        <p class="note" id="device-note" aria-live="polite"></p>
+      </section>
+
+      <section class="view" data-title="Settings" id="settings-drawer" hidden>
+        <h3>You</h3>
+        <div class="stack" id="prefs">
+          <label class="field"><span>Your name</span><input data-setting="user_name" maxlength="80" /></label>
+          <label class="field"><span>Assistant name</span><input data-setting="assistant_name" maxlength="80" /></label>
+          <label class="field"><span>Personality</span><input data-setting="personality" maxlength="80" /></label>
         </div>
-      </div>
-    </main>
-
-    <!-- Right Tabbed Rail: Tasks, Memory, Activity -->
-    <aside class="rail">
-      <div class="tabs" role="tablist">
-        <button class="tab active" data-tab="tasks" type="button">Tasks</button>
-        <button class="tab" data-tab="memory" type="button">Memory</button>
-        <button class="tab" data-tab="activity" type="button">Activity</button>
-      </div>
-
-      <div class="tab-panel active" id="tab-tasks">
-        <form class="stack-form" id="task-add-form">
-          <input id="task-title" type="text" placeholder="New task…" required />
-          <div class="row-2">
-            <input id="task-due" type="text" placeholder="Due (e.g. Friday)" />
-            <select id="task-priority">
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-              <option value="urgent">Urgent</option>
-              <option value="low">Low</option>
-            </select>
-          </div>
-          <button class="btn btn-subtle btn-xs" type="submit">Add task</button>
+        <h3>Daily briefing</h3>
+        <div class="stack">
+          <label class="field"><span>Weather city</span><input data-setting="city" maxlength="80" placeholder="Not set" /></label>
+          <label class="field"><span>Briefing time</span><input data-setting="briefing_time" type="time" /></label>
+          <label class="field"><span>Calendar link</span><input data-setting="calendar_url" type="url" autocomplete="off" spellcheck="false" placeholder="Private iCal address (https://…ics)" /></label>
+          <p class="hint">In Google Calendar: Settings, your calendar, “Secret address in iCal format”.</p>
+        </div>
+        <h3>AI model</h3>
+        <form class="stack" id="brain-form">
+          <label class="field"><span>Provider</span><select id="brain-provider">
+            <option value="auto">Automatic</option><option value="gemini">Gemini</option><option value="openai">OpenAI or compatible</option><option value="ollama">Ollama, on this computer</option><option value="offline">Built-in commands only</option>
+          </select></label>
+          <label class="field"><span>Model</span><input id="brain-model" placeholder="Default" /></label>
+          <button class="btn btn-main" type="submit">Switch model</button>
+          <p class="hint" id="brain-note"></p>
         </form>
-        <form class="stack-form" id="reminder-add-form">
-          <input id="rem-msg" type="text" placeholder="Remind me to…" required />
-          <div class="row-2">
-            <input id="rem-when" type="text" placeholder="in 30m / 7pm" required />
-            <button class="btn btn-subtle btn-xs" type="submit">Remind</button>
-          </div>
-        </form>
-        <div class="rail-head">
-          <span class="muted">Pending</span>
-          <button class="link-btn" id="daily-summary-btn" type="button">Summary</button>
+        <h3>Voice</h3>
+        <div class="stack" id="voice-settings">
+          <label class="field"><span>Listening</span><select id="voice-mode">
+            <option value="off">Off</option><option value="push_to_talk">When I press the mic</option><option value="wake_word">When I say “{{ assistant_name }}”</option><option value="continuous">Always</option>
+          </select></label>
+          <label class="switch"><span>Speak replies aloud</span><input type="checkbox" role="switch" id="speak-replies" /></label>
+          <label class="field"><span>Voice</span><select id="voice-id"></select></label>
+          <label class="field"><span>Speed</span><input type="range" id="voice-rate" min="120" max="260" /></label>
+          <label class="field"><span>Volume</span><input type="range" id="voice-volume" min="0" max="1" step="0.05" /></label>
+          <label class="field"><span>Mic sensitivity</span><input type="range" id="voice-threshold" min="0.001" max="0.05" step="0.001" class="flip" /></label>
+          <label class="field"><span>Microphone</span><select id="mic-device"></select></label>
+          <label class="field"><span>Speaker</span><select id="speaker-device"></select></label>
+          <p class="hint" id="voice-note"></p>
         </div>
-        <div class="rail-list" id="tasks-list"></div>
-      </div>
-
-      <div class="tab-panel" id="tab-memory">
-        <form class="row-2" id="memory-search-form">
-          <input id="memory-query" type="text" placeholder="Search…" />
-          <button class="btn btn-subtle btn-xs" type="submit">Find</button>
-        </form>
-        <div class="rail-head">
-          <button class="link-btn" id="episodes-btn" type="button">Past chats</button>
-          <button class="link-btn" id="mem-consolidate-btn" type="button">Consolidate</button>
+        <h3>Camera and alerts</h3>
+        <div class="stack">
+          <label class="field"><span>Camera</span><select id="camera-index"><option value="0">Camera 1</option></select></label>
+          <button class="btn btn-plain" id="scan-cameras" type="button">Find other cameras</button>
+          <label class="switch"><span>AI vision<small>Lets {{ assistant_name }} send a camera frame or screenshot to your AI model. It asks you every time.</small></span><input type="checkbox" role="switch" data-setting="cloud_vision_enabled" /></label>
+          <label class="switch"><span>Deadline and battery alerts</span><input type="checkbox" role="switch" id="proactive" /></label>
         </div>
-        <form class="stack-form" id="memory-add-form">
-          <input id="mem-key" type="text" placeholder="Key (e.g. subjects)" required />
-          <div class="row-2">
-            <input id="mem-value" type="text" placeholder="Value" required />
-            <select id="mem-category">
-              <option value="general">general</option>
-              <option value="preferences">preferences</option>
-              <option value="personal">personal</option>
-              <option value="projects">projects</option>
-              <option value="goals">goals</option>
-              <option value="tasks">tasks</option>
-              <option value="decisions">decisions</option>
-            </select>
-          </div>
-          <button class="btn btn-subtle btn-xs" type="submit">Save memory</button>
-        </form>
-        <div class="rail-list" id="memory-list"></div>
-      </div>
-
-      <div class="tab-panel" id="tab-activity">
-        <div class="rail-head">
-          <span class="muted" id="tools-summary">Tools &amp; audit</span>
+        <h3>Appearance</h3>
+        <div class="seg seg-wide" role="radiogroup" aria-label="Theme" id="theme">
+          <label><input type="radio" name="theme" value="auto" /><span>Automatic</span></label>
+          <label><input type="radio" name="theme" value="light" /><span>Light</span></label>
+          <label><input type="radio" name="theme" value="dark" /><span>Dark</span></label>
         </div>
-        <div class="rail-list" id="tools-list"></div>
-      </div>
-    </aside>
-  </div>
-
-  <!-- Slide-over Settings Drawer -->
-  <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
-  <aside class="drawer" id="settings-drawer" hidden>
-    <div class="drawer-head">
-      <h2>Settings</h2>
-      <button class="btn btn-ghost btn-xs" id="settings-close-btn" type="button">Close</button>
-    </div>
-
-    <div class="drawer-section">
-      <div class="sb-title">AI Provider</div>
-      <div class="stack-form">
-        <label class="field"><span>Mode</span>
-          <select id="brain-provider-select">
-            <option value="auto">Auto (Failover Chain)</option>
-            <option value="gemini">Gemini</option>
-            <option value="openai">OpenAI / Compatible</option>
-            <option value="ollama">Ollama (Local)</option>
-            <option value="offline">Offline Rules</option>
-          </select>
-        </label>
-        <label class="field"><span>Model override (optional)</span>
-          <input id="brain-model-input" type="text" placeholder="e.g. gemini-3.5-flash-lite" />
-        </label>
-        <button class="btn btn-accent btn-xs" id="brain-switch-btn" type="button">Apply provider</button>
-      </div>
-      <pre class="diag-pre" id="diagnostics-box">—</pre>
-    </div>
-
-    <div class="drawer-section">
-      <div class="sb-title">Voice &amp; Audio</div>
-      <div class="stack-form">
-        <label class="field"><span>Mode</span>
-          <select id="voice-mode-select">
-            <option value="off">Off</option>
-            <option value="push_to_talk">Push-to-Talk</option>
-            <option value="wake_word">Wake Word ("{{ assistant_name|lower }}")</option>
-            <option value="continuous">Continuous</option>
-          </select>
-        </label>
-        <label class="check-row"><input type="checkbox" id="speak-replies-toggle" checked /> Speak replies aloud</label>
-        <label class="field"><span>Microphone</span><select id="mic-device-select"></select></label>
-        <label class="field"><span>Speaker</span><select id="spk-device-select"></select></label>
-        <label class="field"><span>Voice</span><select id="voice-id-select"></select></label>
-        <label class="field"><span>Speed <em id="rate-val">185</em></span><input type="range" id="voice-rate" min="120" max="260" value="185" /></label>
-        <label class="field"><span>Volume <em id="vol-val">95%</em></span><input type="range" id="voice-vol" min="0" max="100" value="95" /></label>
-        <label class="field"><span>Mic threshold <em id="sens-val">0.005</em></span><input type="range" id="voice-sens" min="0.001" max="0.05" step="0.001" value="0.005" /></label>
-      </div>
-      <pre class="diag-pre" id="voice-box">—</pre>
-    </div>
-
-    <div class="drawer-section">
-      <div class="sb-title">Camera &amp; Monitoring</div>
-      <div class="stack-form">
-        <label class="field"><span>Camera device</span><select id="camera-select"></select></label>
-        <label class="check-row"><input type="checkbox" id="proactive-toggle" /> Enable proactive deadline &amp; battery alerts</label>
-      </div>
-    </div>
-
-    <div class="drawer-section">
-      <div class="sb-head">
-        <span class="sb-title">Hardware (Serial)</span>
-        <button class="link-btn" id="estop-clear-btn" type="button">Clear ESTOP</button>
-      </div>
-      <div class="stack-form">
-        <div class="row-2">
-          <select id="serial-port-select"></select>
-          <input id="hw-device-id" type="text" value="desk_node" placeholder="Device ID" />
-        </div>
-        <button class="btn btn-subtle btn-xs" id="hw-connect-btn" type="button">Connect</button>
-        <div class="btn-group">
-          <button class="btn btn-ghost btn-xs" id="hw-ping-btn" type="button">Ping</button>
-          <button class="btn btn-ghost btn-xs" id="hw-temp-btn" type="button">Temp</button>
-          <button class="btn btn-ghost btn-xs" id="hw-led-on-btn" type="button">LED On</button>
-          <button class="btn btn-ghost btn-xs" id="hw-led-off-btn" type="button">LED Off</button>
-        </div>
-      </div>
-      <pre class="diag-pre" id="hardware-box">—</pre>
+      </section>
     </div>
   </aside>
 
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <dialog class="palette" id="palette" aria-label="Search and commands">
+    <div class="palette-field">{{ icon("search") }}<input id="palette-input" type="text" placeholder="Search commands, or ask anything" aria-label="Search commands" role="combobox" aria-expanded="true" aria-controls="palette-list" autocomplete="off" /></div>
+    <ul id="palette-list" role="listbox"></ul>
+  </dialog>
+
+  <div class="dropzone" id="dropzone" aria-hidden="true"><p>{{ icon("file") }}Drop to add to {{ assistant_name }}’s files</p></div>
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+  <noscript>{{ assistant_name }} needs JavaScript to run.</noscript>
 </body>
 </html>

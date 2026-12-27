@@ -77,6 +77,34 @@ class LLMProvider(ABC):
         if res.text:
             yield res.text
 
+    def stream_events(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.7,
+    ) -> Iterator[str | BrainResponse]:
+        """Yield text deltas as they arrive, then exactly one final BrainResponse (with any tool calls).
+
+        Providers without native tool streaming inherit this fallback, which emits the text in one piece.
+        """
+        if tools:
+            res = self.generate(messages, tools=tools, temperature=temperature)
+            if res.text:
+                yield res.text
+            yield res
+            return
+        chunks: list[str] = []
+        for chunk in self.generate_stream(messages, temperature=temperature):
+            chunks.append(chunk)
+            yield chunk
+        yield BrainResponse(
+            text="".join(chunks).strip(), provider=self.name, model=str(getattr(self, "model", ""))
+        )
+
+    def describe_image(self, image_jpeg: bytes, prompt: str) -> str:
+        """Answer a question about one JPEG image."""
+        raise LLMProviderError(f"The '{self.name}' provider cannot look at images.")
+
     def status_info(self) -> dict[str, Any]:
         """Return safe diagnostic status for this provider (never includes secrets)."""
         return {

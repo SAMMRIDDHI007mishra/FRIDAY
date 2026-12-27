@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import logging
 import re
 import sqlite3
@@ -55,6 +56,13 @@ class ReminderRecord:
     created_at: str
 
 
+# "in 30 minutes", "in 30m", "2h", "1.5 hours", "3 days from now" (the "in" is optional for a bare duration)
+_RELATIVE_PATTERN = re.compile(
+    r"(?:\bin\s+|^\s*)(\d+(?:\.\d+)?)\s*"
+    r"(minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w)\b"
+)
+
+
 def _local_now() -> datetime:
     return datetime.now().astimezone()
 
@@ -95,24 +103,21 @@ def parse_natural_datetime(raw: str, now: datetime | None = None) -> datetime | 
         pass
 
     # 2. Relative: "in 30 minutes", "in 2 hours", "in 3 days"
-    rel = re.search(r"\bin\s+(\d+)\s*(min|mins|minute|minutes|hr|hrs|hour|hours|day|days|week|weeks)\b", lower)
+    relative = re.sub(r"\bhalf an? hour\b", "30 minutes", lower)
+    relative = re.sub(r"\ban?\s+(?=(?:min|hour|hr|day|week))", "1 ", relative)
+    rel = _RELATIVE_PATTERN.search(relative)
     if rel:
-        amount = int(rel.group(1))
-        unit = rel.group(2)
-        if unit.startswith("min"):
-            return (ref + timedelta(minutes=amount)).astimezone(timezone.utc)
-        if unit.startswith(("hr", "hour")):
-            return (ref + timedelta(hours=amount)).astimezone(timezone.utc)
-        if unit.startswith("day"):
-            return (ref + timedelta(days=amount)).astimezone(timezone.utc)
-        if unit.startswith("week"):
-            return (ref + timedelta(weeks=amount)).astimezone(timezone.utc)
+        unit_seconds = {"m": 60, "h": 3600, "d": 86400, "w": 604800}[rel.group(2)[0]]
+        try:
+            return (ref + timedelta(seconds=float(rel.group(1)) * unit_seconds)).astimezone(timezone.utc)
+        except OverflowError:
+            return None
 
     # 3. Extract explicit time if present (default 09:00 for bare dates, 20:00 for tonight)
     time_part_match = re.search(r"(?:\bat\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})", lower)
     explicit_time = _parse_time_component(time_part_match.group(1)) if time_part_match else None
 
-    if "tomorrow" in lower:
+    if re.search(r"\b(tomorrow|tmrw|tmr)\b", lower):
         base = (ref + timedelta(days=1)).replace(second=0, microsecond=0)
         hr, mn = explicit_time if explicit_time else (9, 0)
         return base.replace(hour=hr, minute=mn).astimezone(timezone.utc)
@@ -154,7 +159,12 @@ def _next_occurrence(dt_utc: datetime, recurrence: str) -> datetime | None:
     if rec == "weekly":
         return dt_utc + timedelta(weeks=1)
     if rec == "monthly":
-        return dt_utc + timedelta(days=30)
+        # Same day next month in local time, clamped to that month's length (31 Jan -> 28/29 Feb).
+        local = dt_utc.astimezone()
+        year, month = (local.year + 1, 1) if local.month == 12 else (local.year, local.month + 1)
+        day = min(local.day, calendar.monthrange(year, month)[1])
+        naive = datetime(year, month, day, local.hour, local.minute, local.second)
+        return naive.astimezone(timezone.utc)
     return None
 
 
@@ -178,7 +188,7 @@ class TaskManager:
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         try:
             with conn:
@@ -188,6 +198,8 @@ class TaskManager:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            # WAL lets the UI read while the scheduler or a chat turn writes.
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -238,7 +250,9 @@ class TaskManager:
             raise ValueError("Task title cannot be empty.")
         clean_prio = priority.strip().lower() if priority.strip().lower() in TASK_PRIORITIES else "medium"
         clean_rec = recurrence.strip().lower() if recurrence.strip().lower() in RECURRENCE_OPTIONS else "none"
-        due_dt = parse_natural_datetime(due) if due else None
+        due_dt = parse_natural_datetime(due) if due and due.strip() else None
+        if due and due.strip() and due_dt is None:
+            raise ValueError(f"Could not understand due date '{due}'. Try 'tomorrow at 7pm', 'friday' or 'in 2 days'.")
         due_iso = due_dt.isoformat() if due_dt else None
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:

@@ -9,3 +9,6 @@ friday_memory.db
 *.db
 config.json
 models/
+documents/
+*.db-wal
+*.db-shm

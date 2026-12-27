@@ -32,6 +32,8 @@ from friday.vision.onnx_detectors import OnnxHandDetector, YoloXObjectDetector, 
 logger = logging.getLogger(__name__)
 
 DEFAULT_VISION_MODELS_DIR = Path("models/vision")
+_PREVIEW_INTERVAL_S = 0.1  # up to ~10 fps
+_PREVIEW_IDLE_S = 3.0
 
 _EXPRESSION_PHRASES: dict[str, str] = {
     "visible_smile_cue": "You appear to be smiling",
@@ -168,6 +170,11 @@ class VisionSubsystem:
         self._camera_index: int = 0
         self._capture: cv2.VideoCapture | None = None
         self._lock = threading.Lock()
+        # OpenCV/ONNX detector instances are not thread-safe: one analysis at a time.
+        self._analyze_lock = threading.Lock()
+        self._preview_stop = threading.Event()
+        self._last_viewed_at: float = 0.0
+        self._frame_seq: int = 0
         self._last_result: VisionFrameResult | None = None
         self._last_frame_shape: tuple[int, int] = (480, 640)
         self._last_object_labels: dict[int, str] = {}
@@ -342,10 +349,36 @@ class VisionSubsystem:
             self._capture = cap
             self._camera_index = camera_index
             self._camera_active = True
+            self._preview_stop.set()
+            self._preview_stop = threading.Event()
+            threading.Thread(
+                target=self._preview_loop, args=(self._preview_stop,), name="friday-camera", daemon=True
+            ).start()
             return True
+
+    def _preview_loop(self, stop: threading.Event) -> None:
+        """Analyze frames in the background while someone is watching; otherwise stay idle."""
+        while not stop.is_set():
+            if time.monotonic() - self._last_viewed_at > _PREVIEW_IDLE_S:
+                stop.wait(0.15)
+                continue
+            started = time.monotonic()
+            try:
+                if self.capture_and_analyze() is None:
+                    stop.wait(0.5)
+            except Exception:  # noqa: BLE001 - a bad frame must not end the preview
+                logger.exception("Camera preview frame failed")
+                stop.wait(1.0)
+            stop.wait(max(0.0, _PREVIEW_INTERVAL_S - (time.monotonic() - started)))
+
+    def view_frame(self) -> tuple[int, bytes | None]:
+        """Return (sequence, latest preview JPEG) and keep the preview worker awake."""
+        self._last_viewed_at = time.monotonic()
+        return self._frame_seq, self.get_latest_annotated_jpeg()
 
     def stop_camera(self) -> None:
         """Immediately shut down the webcam and clear transient frame buffers."""
+        self._preview_stop.set()
         with self._lock:
             self._camera_active = False
             if self._capture is not None:
@@ -365,10 +398,26 @@ class VisionSubsystem:
         with self._lock:
             if not self._camera_active or self._capture is None:
                 return None
+            if time.monotonic() - self._last_viewed_at > _PREVIEW_IDLE_S:
+                for _ in range(3):  # Drop frames buffered by the driver while nobody was watching.
+                    self._capture.grab()
             ok, frame = self._capture.read()
         if not ok or frame is None:
             return None
         return self.analyze_frame(frame, force_objects=force_objects)
+
+    def capture_raw_jpeg(self) -> bytes | None:
+        """Return one fresh frame without overlays, or None while the camera is off."""
+        with self._lock:
+            if not self._camera_active or self._capture is None:
+                return None
+            for _ in range(3):
+                self._capture.grab()
+            ok, frame = self._capture.read()
+        if not ok or frame is None:
+            return None
+        ok, encoded = cv2.imencode(".jpg", frame)
+        return encoded.tobytes() if ok else None
 
     def get_latest_annotated_jpeg(self) -> bytes | None:
         """Return the latest clean annotated JPEG bytes (only while camera is active)."""
@@ -460,6 +509,10 @@ class VisionSubsystem:
 
     def analyze_frame(self, frame_bgr: np.ndarray, force_objects: bool = False) -> VisionFrameResult:
         """Analyze one BGR image frame strictly in memory with throttled heavy object inference."""
+        with self._analyze_lock:
+            return self._analyze_frame(frame_bgr, force_objects)
+
+    def _analyze_frame(self, frame_bgr: np.ndarray, force_objects: bool) -> VisionFrameResult:
         height, width = frame_bgr.shape[:2]
         self._last_frame_shape = (height, width)
         annotated = frame_bgr.copy()
@@ -581,7 +634,6 @@ class VisionSubsystem:
         now_mono = time.monotonic()
         should_run_objects = (
             force_objects
-            or not self._last_objects_cache
             or (now_mono - self._last_objects_at) >= self._object_interval_s
         )
         if should_run_objects:
@@ -634,8 +686,10 @@ class VisionSubsystem:
             cv2.putText(annotated, tag, (b.x, max(20, b.y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
 
         ok_jpg, encoded = cv2.imencode(".jpg", annotated)
-        if ok_jpg and self._camera_active:
-            self._last_annotated_jpeg = encoded.tobytes()
+        with self._lock:
+            if ok_jpg and self._camera_active:
+                self._last_annotated_jpeg = encoded.tobytes()
+                self._frame_seq += 1
 
         result = VisionFrameResult(
             timestamp=datetime.now(timezone.utc).isoformat(),

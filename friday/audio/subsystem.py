@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import threading
 import time
 from collections import deque
@@ -31,6 +32,12 @@ class VoiceMode(str, Enum):
     PUSH_TO_TALK = "push_to_talk"
     WAKE_WORD = "wake_word"
     CONTINUOUS = "continuous"
+
+
+def _microphone_error(exc: Exception) -> str:
+    if isinstance(exc, ImportError):
+        return "Voice input isn't installed yet. Run: python -m pip install -r requirements.txt"
+    return f"Microphone unavailable: {exc}"
 
 
 class VoiceState(str, Enum):
@@ -61,6 +68,46 @@ class VoiceConfig:
     input_device_index: int | None = None
     output_device_index: int | None = None
     voice_id: str | None = None
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\n+")
+_MIN_SPOKEN_CHARS = 24
+
+
+class ReplySpeaker:
+    """Speaks a streamed reply sentence by sentence instead of waiting for the full text."""
+
+    def __init__(self, voice: VoiceSubsystem) -> None:
+        self._voice = voice
+        self._buffer = ""
+        self._streams = hasattr(voice.tts, "enqueue") and hasattr(voice.tts, "begin_reply")
+        self._reply_id = voice.tts.begin_reply() if self._streams else 0
+
+    def feed(self, chunk: str) -> None:
+        self._buffer += chunk
+        # Hold back while inside a code block so it is summarized, not read out.
+        if not self._streams or self._buffer.count("```") % 2:
+            return
+        cut = 0
+        for match in _SENTENCE_END.finditer(self._buffer):
+            if match.end() - cut >= _MIN_SPOKEN_CHARS:
+                self._say(self._buffer[cut : match.end()])
+                cut = match.end()
+        self._buffer = self._buffer[cut:]
+
+    def flush(self) -> None:
+        text, self._buffer = self._buffer, ""
+        self._say(text)
+
+    def _say(self, text: str) -> None:
+        if not text.strip():
+            return
+        if not self._voice.tts.is_speaking():
+            self._voice._speaking_started_at = time.monotonic()
+        if self._streams:
+            self._voice.tts.enqueue(text, self._reply_id)
+        else:
+            self._voice.tts.speak(text, blocking=False)
 
 
 class VoiceSubsystem:
@@ -99,10 +146,9 @@ class VoiceSubsystem:
         self._was_speaking: bool = False
 
         self._stop_event = threading.Event()
+        self._session_lock = threading.RLock()
         self._listener_thread: threading.Thread | None = None
         self._worker_thread: threading.Thread | None = None
-        self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=120)
-        self._utterance_queue: queue.Queue[tuple[np.ndarray, int]] = queue.Queue(maxsize=4)
 
         # Interactive Push-to-Talk stream state
         self._ptt_lock = threading.Lock()
@@ -210,6 +256,10 @@ class VoiceSubsystem:
         self._speaking_started_at = time.monotonic()
         self.tts.speak(text, blocking=blocking)
 
+    def start_reply(self) -> ReplySpeaker | None:
+        """Begin speaking a reply that is still being generated (None when speech is off)."""
+        return ReplySpeaker(self) if self.config.speak_replies else None
+
     def process_audio_segment(
         self,
         audio_samples: np.ndarray,
@@ -269,8 +319,6 @@ class VoiceSubsystem:
 
     def start_ptt_recording(self) -> bool:
         """Begin interactive push-to-talk capture until stop_ptt_recording() is called."""
-        import sounddevice as sd
-
         with self._ptt_lock:
             if self._ptt_active:
                 return True
@@ -293,6 +341,8 @@ class VoiceSubsystem:
                 self._ptt_chunks.append(chunk)
 
             try:
+                import sounddevice as sd
+
                 stream = sd.InputStream(
                     samplerate=capture_sr,
                     channels=1,
@@ -303,7 +353,7 @@ class VoiceSubsystem:
                 )
                 stream.start()
             except Exception as exc:  # noqa: BLE001
-                self.last_error = f"Microphone unavailable: {exc}"
+                self.last_error = _microphone_error(exc)
                 logger.warning("PTT microphone start failed: %s", exc)
                 self._ptt_active = False
                 return False
@@ -338,8 +388,6 @@ class VoiceSubsystem:
 
     def record_push_to_talk(self, duration_seconds: float = 4.0) -> tuple[str, EngineResponse | None]:
         """Explicitly capture one fixed-duration microphone utterance for push-to-talk interaction."""
-        import sounddevice as sd
-
         if self.tts.is_speaking():
             self.tts.stop()
         self.last_error = None
@@ -347,6 +395,8 @@ class VoiceSubsystem:
         frames = int(capture_sr * max(0.5, min(duration_seconds, 30.0)))
         self._ptt_active = True
         try:
+            import sounddevice as sd
+
             recording = sd.rec(
                 frames,
                 samplerate=capture_sr,
@@ -379,22 +429,33 @@ class VoiceSubsystem:
             self.mode = mode
             return
 
-        self.last_error = None
-        self.mode = mode
-        self._stop_event.clear()
-        self._drain_queues()
-        self.mic_active = True
-        self._worker_thread = threading.Thread(target=self._process_worker, daemon=True)
-        self._worker_thread.start()
-        self._listener_thread = threading.Thread(target=self._listen_loop, daemon=True)
-        self._listener_thread.start()
+        with self._session_lock:
+            # Each session owns its stop signal and queues, so a thread that is still winding down
+            # from the previous session can never be revived or steal this session's audio.
+            stop = threading.Event()
+            audio_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=120)
+            utterance_q: queue.Queue[tuple[np.ndarray, int]] = queue.Queue(maxsize=4)
+            self._stop_event.set()
+            self._stop_event = stop
+            self.last_error = None
+            self.mode = mode
+            self.mic_active = True
+            self._worker_thread = threading.Thread(
+                target=self._process_worker, args=(stop, utterance_q), name="friday-voice-worker", daemon=True
+            )
+            self._listener_thread = threading.Thread(
+                target=self._listen_loop, args=(stop, audio_q, utterance_q), name="friday-voice-listener", daemon=True
+            )
+            self._worker_thread.start()
+            self._listener_thread.start()
 
     def stop_listening(self) -> None:
         """Stop microphone capture immediately and reset indicator."""
-        self._stop_event.set()
-        self.mic_active = False
-        self.current_level = 0.0
-        self.mode = VoiceMode.OFF
+        with self._session_lock:
+            self._stop_event.set()
+            self.mic_active = False
+            self.current_level = 0.0
+            self.mode = VoiceMode.OFF
         self.tts.stop()
         if self._ptt_active:
             with self._ptt_lock:
@@ -408,27 +469,26 @@ class VoiceSubsystem:
                 self._ptt_chunks = []
                 self._ptt_active = False
 
-    def _drain_queues(self) -> None:
-        for q in (self._audio_queue, self._utterance_queue):
-            while not q.empty():
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    break
-
-    def _process_worker(self) -> None:
-        while not self._stop_event.is_set():
+    def _process_worker(
+        self, stop: threading.Event, utterance_q: queue.Queue[tuple[np.ndarray, int]]
+    ) -> None:
+        while not stop.is_set():
             try:
-                segment, capture_sr = self._utterance_queue.get(timeout=0.3)
+                segment, capture_sr = utterance_q.get(timeout=0.3)
             except queue.Empty:
                 continue
+            if stop.is_set():
+                break
             self.process_audio_segment(segment, speak_reply=True, sample_rate=capture_sr)
 
-    def _listen_loop(self) -> None:
-        import sounddevice as sd
-
+    def _listen_loop(
+        self,
+        stop: threading.Event,
+        audio_q: queue.Queue[np.ndarray],
+        utterance_q: queue.Queue[tuple[np.ndarray, int]],
+    ) -> None:
         retried_default = False
-        while not self._stop_event.is_set():
+        while not stop.is_set():
             capture_sr = select_capture_samplerate(self.config.input_device_index, self.config.sample_rate)
             blocksize = max(256, int(capture_sr * self.config.chunk_duration_s))
             max_chunks = max(5, int(self.config.max_utterance_seconds / self.config.chunk_duration_s))
@@ -438,11 +498,11 @@ class VoiceSubsystem:
                     logger.debug("Audio input status: %s", status)
                 chunk = indata[:, 0].copy()
                 try:
-                    self._audio_queue.put_nowait(chunk)
+                    audio_q.put_nowait(chunk)
                 except queue.Full:
                     try:
-                        self._audio_queue.get_nowait()
-                        self._audio_queue.put_nowait(chunk)
+                        audio_q.get_nowait()
+                        audio_q.put_nowait(chunk)
                     except queue.Empty:
                         pass
 
@@ -451,6 +511,8 @@ class VoiceSubsystem:
             silent_chunks = 0
 
             try:
+                import sounddevice as sd
+
                 with sd.InputStream(
                     samplerate=capture_sr,
                     channels=1,
@@ -459,9 +521,9 @@ class VoiceSubsystem:
                     device=self.config.input_device_index,
                     callback=_callback,
                 ):
-                    while not self._stop_event.is_set():
+                    while not stop.is_set():
                         try:
-                            chunk = self._audio_queue.get(timeout=0.3)
+                            chunk = audio_q.get(timeout=0.3)
                         except queue.Empty:
                             continue
 
@@ -503,7 +565,7 @@ class VoiceSubsystem:
                                 silent_chunks = 0
                                 pre_roll.clear()
                                 try:
-                                    self._utterance_queue.put_nowait((segment, capture_sr))
+                                    utterance_q.put_nowait((segment, capture_sr))
                                 except queue.Full:
                                     logger.debug("Dropped utterance because processing queue is full.")
                         else:
@@ -515,7 +577,7 @@ class VoiceSubsystem:
                             silent_chunks = 0
                             pre_roll.clear()
                             try:
-                                self._utterance_queue.put_nowait((segment, capture_sr))
+                                utterance_q.put_nowait((segment, capture_sr))
                             except queue.Full:
                                 pass
                 break
@@ -524,16 +586,19 @@ class VoiceSubsystem:
                 if (
                     not retried_default
                     and self.config.input_device_index is not None
-                    and not self._stop_event.is_set()
+                    and not stop.is_set()
                 ):
                     retried_default = True
                     self.last_error = f"Selected microphone disconnected ({exc}); switching to default mic."
                     self.config.input_device_index = None
                     continue
-                self.last_error = f"Microphone unavailable: {exc}"
+                self.last_error = _microphone_error(exc)
                 break
 
-        self.mic_active = False
-        self.current_level = 0.0
-        if self._stop_event.is_set():
-            self.mode = VoiceMode.OFF
+        with self._session_lock:
+            # Only the current session may change shared state; a superseded one exits silently.
+            if self._stop_event is stop and not stop.is_set():
+                stop.set()
+                self.mic_active = False
+                self.current_level = 0.0
+                self.mode = VoiceMode.OFF

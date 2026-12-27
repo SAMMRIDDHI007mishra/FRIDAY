@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,40 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "user_name": "Samriddhi",
     "personality": "friendly",
 }
+
+
+# Preferences the UI may read and change, with their defaults.
+EDITABLE_SETTINGS: dict[str, Any] = {
+    **DEFAULT_CONFIG,
+    "city": "",
+    "calendar_url": "",
+    "briefing_time": "",
+    "cloud_vision_enabled": False,
+}
+
+
+def normalize_setting(key: str, value: Any) -> Any:
+    """Return a clean value for an editable setting, or raise ValueError with a user-facing reason."""
+    if key not in EDITABLE_SETTINGS:
+        raise ValueError(f"Unknown setting '{key}'.")
+    if isinstance(EDITABLE_SETTINGS[key], bool):
+        if not isinstance(value, bool):
+            raise ValueError(f"'{key}' must be true or false.")
+        return value
+    text = str(value if value is not None else "").strip()
+    limit = 2000 if key == "calendar_url" else 80
+    if len(text) > limit or any(ord(ch) < 32 for ch in text):
+        raise ValueError(f"'{key}' is too long or contains invalid characters.")
+    if key in DEFAULT_CONFIG and not text:
+        raise ValueError(f"'{key}' cannot be empty.")
+    if key == "briefing_time" and text and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", text):
+        raise ValueError("Briefing time must look like 07:30.")
+    if key == "calendar_url" and text:
+        if text.lower().startswith("webcal://"):
+            text = "https://" + text[len("webcal://") :]
+        if not text.lower().startswith("https://"):
+            raise ValueError("The calendar link must start with https:// or webcal://.")
+    return text
 
 
 def load_config(config_path: Path = CONFIG_FILE) -> dict[str, Any]:

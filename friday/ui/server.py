@@ -1,10 +1,11 @@
-"""Flask-based futuristic workstation server wired strictly to real FRIDAY subsystems."""
+"""Flask workstation server wired strictly to real FRIDAY subsystems."""
 
 from __future__ import annotations
 
 import json
 import logging
 import threading
+import time
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -27,6 +28,7 @@ from friday.hardware import (
 from friday.models import EngineResponse
 from friday.proactive import ProactiveMonitor
 from friday.tools.os_tools import get_system_status
+from friday.ui.security import ApiError, install_request_guard, json_body, number
 from friday.vision import VisionSubsystem, list_available_cameras
 
 logger = logging.getLogger(__name__)
@@ -97,6 +99,7 @@ class ConfirmationManager:
                     "description": p.description,
                     "arguments": p.arguments,
                     "created_at": p.created_at,
+                    "timeout_seconds": self.timeout_seconds,
                 }
                 for p in self._pending.values()
             ]
@@ -108,6 +111,7 @@ def create_workstation_app(
     hal: HardwareAbstractionLayer | None = None,
     voice: VoiceSubsystem | None = None,
     proactive: ProactiveMonitor | None = None,
+    allowed_hosts: tuple[str, ...] = (),
 ) -> Flask:
     """Create the local Flask workstation application for FRIDAY."""
     ui_root = Path(__file__).parent
@@ -116,6 +120,7 @@ def create_workstation_app(
         template_folder=str(ui_root / "templates"),
         static_folder=str(ui_root / "static"),
     )
+    install_request_guard(app, allowed_hosts)
 
     active_vision = vision or VisionSubsystem()
     active_hal = hal or HardwareAbstractionLayer()
@@ -203,7 +208,13 @@ def create_workstation_app(
             if active_voice.config.speak_replies:
                 active_voice.speak_reply(msg, blocking=False)
 
+        elif ev.event_type == "briefing_ready":
+            text = str(ev.payload.get("text", ""))
+            _emit_event("assistant", text, intent="briefing", source="scheduler")
+            active_voice.speak_reply(text, blocking=False)
+
     active_engine.event_bus.subscribe("reminder_triggered", _on_system_event)
+    active_engine.event_bus.subscribe("briefing_ready", _on_system_event)
     orchestrator = AgentOrchestrator(
         store=active_engine.memory_store,
         registry=active_engine.registry,
@@ -223,7 +234,7 @@ def create_workstation_app(
 
     @app.post("/api/chat")
     def api_chat():
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         message = str(payload.get("message", "")).strip()
         if not message:
             return jsonify({"error": "Message cannot be empty."}), 400
@@ -246,7 +257,7 @@ def create_workstation_app(
 
     @app.post("/api/chat/stream")
     def api_chat_stream():
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         message = str(payload.get("message", "")).strip()
         if not message:
             return jsonify({"error": "Message cannot be empty."}), 400
@@ -254,10 +265,25 @@ def create_workstation_app(
         active_voice.interrupt_speech()
 
         def _gen():
-            for item in active_engine.stream_command(message):
-                if item.get("type") == "done" and (speak is True or (speak is None and active_voice.config.speak_replies)):
-                    active_voice.speak_reply(str(item.get("text", "")), blocking=False)
-                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+            speaker = active_voice.start_reply() if speak is not False else None
+            spoke_tokens = False
+            try:
+                for item in active_engine.stream_command(message):
+                    if speaker is not None:
+                        if item["type"] == "token":
+                            speaker.feed(item["token"])
+                            spoke_tokens = True
+                        elif item["type"] == "tool":
+                            speaker.flush()
+                        elif item["type"] == "done":
+                            if not spoke_tokens or item.get("error"):
+                                speaker.feed(str(item.get("text", "")))
+                            speaker.flush()
+                    yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+            except Exception:  # noqa: BLE001 - headers are sent, so report the failure in-band
+                logger.exception("Chat stream failed")
+                failure = {"type": "error", "error": "The reply stopped unexpectedly. Try again."}
+                yield f"data: {json.dumps(failure)}\n\n"
 
         return Response(
             stream_with_context(_gen()),
@@ -284,6 +310,117 @@ def create_workstation_app(
             }
         )
 
+    @app.get("/api/live")
+    def api_live():
+        """Push state changes to the UI over one SSE connection instead of being polled."""
+        since = request.args.get("since", default=0, type=int)
+        bus_since = request.args.get("bus_since", default=0, type=int)
+
+        def _gen():
+            seq, bus_seq = since, bus_since
+            previous: dict[str, Any] = {}
+            last_sent = time.monotonic()
+            yield "retry: 1500\n\n"
+            while True:
+                voice_state = active_voice.status()
+                voice_state.pop("voices", None)
+                snapshot: dict[str, Any] = {
+                    "voice": voice_state,
+                    "confirmations": confirmations.list_pending(),
+                    "vision": {
+                        "camera_active": active_vision.camera_active,
+                        "last_summary": active_vision.status()["last_summary"],
+                    },
+                    "estop_active": active_hal.estop_active,
+                }
+                update = {k: v for k, v in snapshot.items() if previous.get(k) != v}
+                previous = snapshot
+                with events_lock:
+                    fresh = [e for e in events_log if e["seq"] > seq]
+                system = [e.to_dict() for e in active_engine.event_bus.since(bus_seq, limit=40)]
+                if fresh:
+                    seq = fresh[-1]["seq"]
+                    update["events"] = fresh
+                if system:
+                    bus_seq = system[-1]["seq"]
+                    update["system_events"] = system
+                if update:
+                    update["latest_seq"], update["latest_bus_seq"] = seq, bus_seq
+                    yield f"data: {json.dumps(update, ensure_ascii=False, default=str)}\n\n"
+                    last_sent = time.monotonic()
+                elif time.monotonic() - last_sent > 15:
+                    yield ": keep-alive\n\n"  # also how a closed tab is noticed
+                    last_sent = time.monotonic()
+                busy = voice_state["mic_active"] or voice_state["ptt_active"]
+                time.sleep(0.06 if busy else 0.2)
+
+        return Response(_gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/conversation")
+    def api_conversation():
+        """Current conversation plus stream cursors, so a reload resumes without gaps or repeats."""
+        with events_lock:
+            latest = seq_counter["value"]
+        return jsonify(
+            {
+                "messages": [
+                    {"role": m.role, "text": m.content}
+                    for m in active_engine.context.get_messages()
+                    if m.role in ("user", "assistant")
+                ],
+                "latest_seq": latest,
+                "latest_bus_seq": active_engine.event_bus.latest_seq,
+            }
+        )
+
+    @app.delete("/api/conversation")
+    def api_conversation_clear():
+        active_voice.interrupt_speech()
+        active_engine.start_new_conversation()
+        return jsonify({"cleared": True})
+
+    @app.get("/api/briefing")
+    def api_briefing():
+        briefing = active_engine.briefing.build()
+        return jsonify({**briefing, "text": active_engine.briefing.as_text(briefing)})
+
+    @app.get("/api/documents")
+    def api_documents_list():
+        return jsonify({"documents": [asdict(d) for d in active_engine.documents.list_documents()]})
+
+    @app.post("/api/documents")
+    def api_documents_add():
+        upload = request.files.get("file")
+        if upload is None or not upload.filename:
+            raise ApiError("Choose a file to add.")
+        try:
+            rec = active_engine.documents.add_upload(upload.filename, upload.read())
+        except ValueError as exc:
+            raise ApiError(str(exc)) from exc
+        active_engine.event_bus.publish("documents_updated", "ui", {"id": rec.id})
+        return jsonify({"document": asdict(rec)})
+
+    @app.delete("/api/documents/<int:document_id>")
+    def api_documents_delete(document_id: int):
+        if not active_engine.documents.remove(document_id):
+            raise ApiError("Document not found.", 404)
+        return jsonify({"deleted": True, "id": document_id})
+
+    @app.get("/api/integrations")
+    def api_integrations():
+        return jsonify({"mcp": active_engine.mcp.status()})
+
+    @app.get("/api/settings")
+    def api_settings():
+        return jsonify(active_engine.settings())
+
+    @app.post("/api/settings")
+    def api_settings_update():
+        try:
+            return jsonify(active_engine.update_settings(json_body()))
+        except ValueError as exc:
+            raise ApiError(str(exc)) from exc
+
     @app.get("/api/brain/status")
     def api_brain_status():
         return jsonify(
@@ -295,7 +432,7 @@ def create_workstation_app(
 
     @app.post("/api/brain/switch")
     def api_brain_switch():
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         provider_name = str(payload.get("provider", "auto")).strip().lower()
         model = str(payload.get("model", "")).strip() or None
         status = active_engine.switch_provider(provider_name, model=model)
@@ -310,7 +447,7 @@ def create_workstation_app(
 
     @app.post("/api/tasks")
     def api_tasks_create():
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         try:
             rec = active_engine.task_manager.create_task(
                 title=str(payload.get("title", "")),
@@ -346,7 +483,7 @@ def create_workstation_app(
 
     @app.post("/api/reminders")
     def api_reminders_create():
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         try:
             rec = active_engine.task_manager.create_reminder(
                 message=str(payload.get("message", "")),
@@ -360,8 +497,8 @@ def create_workstation_app(
 
     @app.post("/api/reminders/<int:reminder_id>/snooze")
     def api_reminders_snooze(reminder_id: int):
-        payload = request.get_json(silent=True) or {}
-        minutes = int(payload.get("minutes", 30))
+        payload = json_body()
+        minutes = number(payload, "minutes", 30, low=1, high=60 * 24 * 30)
         rec = active_engine.task_manager.snooze_reminder(reminder_id, minutes=minutes)
         if rec is None:
             return jsonify({"error": "Reminder not found."}), 404
@@ -397,7 +534,7 @@ def create_workstation_app(
 
     @app.post("/api/confirmations/<req_id>")
     def api_confirmations_resolve(req_id: str):
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         approved = bool(payload.get("approved", False))
         ok = confirmations.resolve(req_id, approved=approved)
         if not ok:
@@ -470,7 +607,7 @@ def create_workstation_app(
 
     @app.post("/api/memory")
     def api_memory_add():
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         key = str(payload.get("key", "")).strip()
         value = str(payload.get("value", "")).strip()
         category = str(payload.get("category", "general")).strip()
@@ -503,7 +640,7 @@ def create_workstation_app(
 
     @app.post("/api/voice/mode")
     def api_voice_mode():
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         raw_mode = str(payload.get("mode", "off")).strip().lower()
         try:
             mode = VoiceMode(raw_mode)
@@ -542,20 +679,16 @@ def create_workstation_app(
 
     @app.post("/api/voice/config")
     def api_voice_config():
-        payload = request.get_json(silent=True) or {}
-        in_dev = payload.get("input_device_index")
-        out_dev = payload.get("output_device_index")
+        payload = json_body()
         active_voice.configure(
-            speech_rate=int(payload["speech_rate"]) if payload.get("speech_rate") is not None else None,
-            volume=float(payload["volume"]) if payload.get("volume") is not None else None,
-            energy_threshold=(
-                float(payload["energy_threshold"]) if payload.get("energy_threshold") is not None else None
-            ),
+            speech_rate=number(payload, "speech_rate"),
+            volume=number(payload, "volume", kind=float),
+            energy_threshold=number(payload, "energy_threshold", kind=float),
             speak_replies=bool(payload["speak_replies"]) if "speak_replies" in payload else None,
             wake_word=str(payload["wake_word"]) if payload.get("wake_word") else None,
             voice_id=str(payload["voice_id"]) if payload.get("voice_id") else None,
-            input_device_index=(int(in_dev) if in_dev not in (None, "") else None),
-            output_device_index=(int(out_dev) if out_dev not in (None, "") else None),
+            input_device_index=number(payload, "input_device_index"),
+            output_device_index=number(payload, "output_device_index"),
             update_input_device="input_device_index" in payload,
             update_output_device="output_device_index" in payload,
         )
@@ -576,8 +709,8 @@ def create_workstation_app(
 
     @app.post("/api/vision/start")
     def api_vision_start():
-        payload = request.get_json(silent=True) or {}
-        cam_idx = int(payload.get("camera_index", 0))
+        payload = json_body()
+        cam_idx = number(payload, "camera_index", 0, low=0, high=16)
         started = active_vision.start_camera(camera_index=cam_idx)
         status = active_vision.status()
         if not started:
@@ -593,7 +726,7 @@ def create_workstation_app(
     def api_vision_describe():
         if not active_vision.camera_active:
             return jsonify({"error": "Camera is off. Enable camera first."}), 409
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         focus = str(payload.get("focus", "general")).strip().lower()
         prompt_map = {
             "held_object": "what am i holding",
@@ -610,11 +743,31 @@ def create_workstation_app(
     def api_vision_frame():
         if not active_vision.camera_active:
             return jsonify({"error": "Camera is off."}), 404
-        active_vision.capture_and_analyze()
-        jpeg = active_vision.get_latest_annotated_jpeg()
+        _, jpeg = active_vision.view_frame()
+        if not jpeg:  # First view after enabling: the background worker has no frame yet.
+            active_vision.capture_and_analyze()
+            _, jpeg = active_vision.view_frame()
         if not jpeg:
             return jsonify({"error": "No frame available."}), 404
         return Response(jpeg, mimetype="image/jpeg")
+
+    @app.get("/api/vision/stream")
+    def api_vision_stream():
+        if not active_vision.camera_active:
+            return jsonify({"error": "Camera is off."}), 404
+
+        def _gen():
+            sent = -1
+            while active_vision.camera_active:
+                seq, jpeg = active_vision.view_frame()
+                if jpeg and seq != sent:
+                    sent = seq
+                    yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+                time.sleep(0.05)
+
+        return Response(
+            _gen(), mimetype="multipart/x-mixed-replace; boundary=frame", headers={"Cache-Control": "no-store"}
+        )
 
     @app.get("/api/hardware/status")
     def api_hardware_status():
@@ -628,11 +781,11 @@ def create_workstation_app(
 
     @app.post("/api/hardware/connect")
     def api_hardware_connect():
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         port = str(payload.get("port", "")).strip()
         device_id = str(payload.get("device_id", "friday_node")).strip() or "friday_node"
         platform = str(payload.get("platform", "arduino_uno")).strip() or "arduino_uno"
-        baudrate = int(payload.get("baudrate", 115200))
+        baudrate = number(payload, "baudrate", 115200, low=300, high=4_000_000)
         if not port:
             return jsonify({"error": "Serial port is required (e.g., COM3)."}), 400
         transport = SerialTransport(port=port, baudrate=baudrate)
@@ -647,26 +800,26 @@ def create_workstation_app(
             endpoint=port,
             capabilities=tuple(HardwareCommandType),
         )
+        active_hal.unregister_device(device_id)  # Release the old port if this ID is being reused.
         active_hal.register_device(dev, transport)
         return jsonify({"connected": True, "devices": active_hal.list_devices()})
 
     @app.post("/api/hardware/disconnect")
     def api_hardware_disconnect():
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         device_id = str(payload.get("device_id", "")).strip()
-        entry = active_hal._devices.pop(device_id, None)  # noqa: SLF001
-        if entry is None:
+        if not active_hal.unregister_device(device_id):
             return jsonify({"error": f"Device '{device_id}' not found."}), 404
-        _, transport = entry
-        transport.disconnect()
         return jsonify({"disconnected": True, "devices": active_hal.list_devices()})
 
     @app.post("/api/hardware/command")
     def api_hardware_command():
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         device_id = str(payload.get("device_id", "")).strip()
         command = str(payload.get("command", "PING")).strip().upper()
         params = payload.get("params") or {}
+        if not isinstance(params, dict):
+            raise ApiError("'params' must be an object.")
         resp = active_hal.execute(device_id=device_id, command=command, params=params)
         status_code = 200 if resp.success else 400
         return jsonify(asdict(resp)), status_code
@@ -688,7 +841,7 @@ def create_workstation_app(
 
     @app.post("/api/proactive/toggle")
     def api_proactive_toggle():
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         enabled = bool(payload.get("enabled", False))
         active_proactive.set_enabled(enabled)
         return jsonify(active_proactive.status())

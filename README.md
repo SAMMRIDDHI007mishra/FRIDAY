@@ -2,7 +2,7 @@
 
 > A modular, multimodal personal AI assistant built in Python, combining real-time voice interaction, bounded LLM tool orchestration, structured SQLite memory, local computer vision, physical hardware control, and a live local Workstation UI.
 
-**Current Version:** `v1.4` (Voice-First, Local ONNX Vision/STT & Interactive Workstation)
+**Current Version:** `v2.0`
 
 ---
 
@@ -19,7 +19,11 @@
 | **Computer Vision** | **Working** | [friday/vision/](friday/vision/) — Privacy-first (`camera_active=False` by default, no continuous saving), OpenCV YuNet face + 5-landmark head-pose/gaze, ONNX 21-point HandPose + gesture classifier, ONNX YOLOX 80-class object detector, plus OpenCV cascade fallback. |
 | **Physical Hardware HAL** | **Working (Requires Arduino/ESP32 Hardware)** | [friday/hardware/](friday/hardware/), [hardware_firmware/friday_node/friday_node.ino](hardware_firmware/friday_node/friday_node.ino) — USB Serial (`pyserial`) & MQTT (`paho-mqtt`), command allowlist, safety limits, threshold alerts, confirmation gate, Emergency Stop latch. |
 | **Multi-Agent & Proactive** | **Working (Proactive Opt-In)** | [friday/agents/](friday/agents/), [friday/proactive/](friday/proactive/) — `AgentOrchestrator` + `VerificationAgent` + specialized domain agents; opt-in `ProactiveMonitor`. |
-| **Workstation UI** | **Working** | [friday/ui/](friday/ui/) — Dark cyan-accented Flask workstation (`python main.py --web`) with live Push-to-Talk/Wake-Word/Continuous voice controls, mic level meter, interactive permission confirmations, live webcam preview, memory CRUD, hardware connect/control, and ESTOP. |
+| **Workstation UI** | **Working** | [friday/ui/](friday/ui/) — Conversation-first workspace (`python main.py --web`, or `--desktop` for a tray app) in plain Flask + JavaScript with no build step. Live push over SSE, streaming replies with tool steps, approvals, command palette (Ctrl+K), light/dark themes, phone layout, and an always-visible device stop. |
+| **Documents** | **Working** | [friday/knowledge/](friday/knowledge/) — Local full-text index of PDF, Word, text and code files; answers cite document and page. |
+| **Briefing & Calendar** | **Working (setup in Settings)** | [friday/briefing.py](friday/briefing.py) — Tasks and reminders, weather for a chosen city (Open-Meteo), and any private iCal link. Optional daily time. |
+| **MCP Tools** | **Working (servers defined in `config.json`)** | [friday/tools/mcp_client.py](friday/tools/mcp_client.py) — External tools ask for approval on every use unless listed in `auto_approve`. |
+| **AI Vision** | **Off by default** | [friday/tools/extended.py](friday/tools/extended.py) — Sends one camera frame or screenshot to the AI model, after asking each time. |
 
 ---
 
@@ -70,9 +74,29 @@ python main.py --voice --voice-mode continuous
 python main.py
 ```
 
-### Futuristic Workstation Web UI (`http://127.0.0.1:5000`)
+### Workstation (`http://127.0.0.1:5000`)
 ```powershell
 python main.py --web
+```
+
+### Desktop app (Windows tray, opens with Ctrl+Alt+Space)
+```powershell
+python main.py --desktop
+```
+
+### Optional: search by meaning
+Without this, search matches words. With [Ollama](https://ollama.com) running, everything stays on this computer:
+```powershell
+ollama pull nomic-embed-text
+```
+Set `FRIDAY_EMBEDDINGS=gemini` in `.env` to use Google instead; that sends memories (except sensitive ones) and document text to Google.
+
+### Optional: MCP servers
+Add them to `config.json` and restart. They can run programs, so only add servers you trust:
+```json
+"mcp_servers": {
+  "notes": {"command": "npx", "args": ["-y", "your-mcp-server"], "auto_approve": ["search"]}
+}
 ```
 
 ### Automated Tests

@@ -26,8 +26,13 @@ class ReminderScheduler:
         self.event_bus = event_bus
         self.on_trigger = on_trigger
         self.poll_seconds = max(0.5, float(poll_seconds))
+        self._checks: list[Callable[[], None]] = []
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def add_check(self, check: Callable[[], None]) -> None:
+        """Run an extra quick check on every poll."""
+        self._checks.append(check)
 
     @property
     def running(self) -> bool:
@@ -74,4 +79,9 @@ class ReminderScheduler:
                 self.check_once()
             except Exception:  # noqa: BLE001
                 logger.exception("ReminderScheduler poll error")
+            for check in self._checks:
+                try:
+                    check()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Scheduled check failed")
             self._stop_event.wait(self.poll_seconds)

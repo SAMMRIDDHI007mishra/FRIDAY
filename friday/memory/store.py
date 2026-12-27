@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from friday.brain.embeddings import Embedder
 from memory import load_memory as load_legacy_json_memory
 
 logger = logging.getLogger(__name__)
@@ -130,6 +131,8 @@ class MemoryStore:
     ) -> None:
         self.db_path = Path(db_path)
         self.enabled = enabled
+        # Optional: set to an Embedder to match by meaning as well as by wording.
+        self.embedder: Embedder | None = None
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
         if legacy_json_path is not None and legacy_json_path.exists():
@@ -137,7 +140,7 @@ class MemoryStore:
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(str(self.db_path))
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         try:
             with conn:
@@ -147,6 +150,8 @@ class MemoryStore:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            # WAL lets the UI read while the scheduler or a chat turn writes.
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS memories (
@@ -336,6 +341,14 @@ class MemoryStore:
                 seen_values[sig] = rec
         return {"scanned": len(records), "removed_duplicates": removed, "remaining": len(records) - removed}
 
+    def _meaning_scores(self, query: str, records: list[MemoryRecord]) -> dict[int, float]:
+        """Embedding similarity per record id. Sensitive records are never embedded."""
+        if self.embedder is None or not self.embedder.usable:
+            return {}
+        safe = [r for r in records if not r.sensitive]
+        scores = self.embedder.similarities(query, [f"{r.key}: {r.value}" for r in safe])
+        return {r.id: s for r, s in zip(safe, scores or []) if s is not None}
+
     def search(self, query: str, limit: int = 10, include_sensitive: bool = True) -> list[MemoryRecord]:
         """Hybrid keyword + char-ngram semantic similarity search with importance and recency weighting."""
         clean_query = query.strip().lower()
@@ -349,6 +362,8 @@ class MemoryStore:
         all_records = self.list_all(limit=500)
         now = datetime.now(timezone.utc)
         scored: list[tuple[float, MemoryRecord]] = []
+
+        meaning = self._meaning_scores(query, all_records)
 
         for rec in all_records:
             if not include_sensitive and rec.sensitive:
@@ -376,6 +391,7 @@ class MemoryStore:
             sem_sim = _cosine_counter(query_ngrams, _char_ngrams(f"{key_l} {val_l} {rec.category}"))
             if sem_sim >= 0.12:
                 score += sem_sim * 5.0
+            score += max(0.0, meaning.get(rec.id, 0.0) - 0.5) * 16.0
 
             if score > 0:
                 # Importance boost + gentle recency boost

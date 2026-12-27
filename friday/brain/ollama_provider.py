@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 from collections.abc import Iterator
@@ -67,23 +68,7 @@ class OllamaProvider(LLMProvider):
         tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.7,
     ) -> BrainResponse:
-        formatted_messages: list[dict[str, Any]] = []
-        for msg in messages:
-            entry: dict[str, Any] = {"role": msg.role, "content": msg.content}
-            if msg.role == "tool" and msg.tool_name:
-                entry["name"] = msg.tool_name
-            formatted_messages.append(entry)
-
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": formatted_messages,
-            "stream": False,
-            "options": {"temperature": temperature},
-        }
-        if tools:
-            payload["tools"] = [
-                {"type": "function", "function": tool_schema} for tool_schema in tools
-            ]
+        payload = self._build_payload(messages, tools, temperature, stream=False)
 
         try:
             with httpx.Client(timeout=self.timeout_seconds, transport=self._transport) as client:
@@ -100,38 +85,81 @@ class OllamaProvider(LLMProvider):
             raise LLMProviderError("Ollama returned invalid JSON.") from exc
 
         message_obj = data.get("message") or {}
-        content = str(message_obj.get("content", "")).strip()
-        tool_calls: list[ToolCall] = []
-        for idx, tc in enumerate(message_obj.get("tool_calls") or []):
+        return BrainResponse(
+            text=str(message_obj.get("content", "")).strip(),
+            tool_calls=self._parse_tool_calls(message_obj.get("tool_calls") or []),
+            provider=self.name,
+            model=self.model,
+        )
+
+    def _build_payload(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None,
+        temperature: float,
+        stream: bool,
+    ) -> dict[str, Any]:
+        formatted: list[dict[str, Any]] = []
+        for msg in messages:
+            entry: dict[str, Any] = {"role": msg.role, "content": msg.content}
+            if msg.role == "tool" and msg.tool_name:
+                entry["name"] = msg.tool_name
+            if msg.tool_calls:
+                entry["tool_calls"] = [
+                    {"function": {"name": tc.name, "arguments": tc.arguments}} for tc in msg.tool_calls
+                ]
+            formatted.append(entry)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": formatted,
+            "stream": stream,
+            "options": {"temperature": temperature},
+        }
+        if tools:
+            payload["tools"] = [{"type": "function", "function": schema} for schema in tools]
+        return payload
+
+    @staticmethod
+    def _parse_tool_calls(raw_calls: list[dict[str, Any]], offset: int = 0) -> list[ToolCall]:
+        calls: list[ToolCall] = []
+        for idx, tc in enumerate(raw_calls, start=offset):
             fn = tc.get("function") or {}
             fn_name = str(fn.get("name", ""))
             fn_args = fn.get("arguments") or {}
             if isinstance(fn_args, dict) and fn_name:
-                tool_calls.append(ToolCall(id=f"ollama_{idx}_{fn_name}", name=fn_name, arguments=fn_args))
+                calls.append(ToolCall(id=f"ollama_{idx}_{fn_name}", name=fn_name, arguments=fn_args))
+        return calls
 
-        return BrainResponse(
-            text=content,
-            tool_calls=tool_calls,
-            provider=self.name,
-            model=self.model,
-        )
+    def describe_image(self, image_jpeg: bytes, prompt: str) -> str:
+        message = {"role": "user", "content": prompt, "images": [base64.b64encode(image_jpeg).decode("ascii")]}
+        try:
+            with httpx.Client(timeout=55.0, transport=self._transport) as client:
+                response = client.post(
+                    f"{self.base_url}/api/chat", json={"model": self.model, "messages": [message], "stream": False}
+                )
+            response.raise_for_status()
+            return str(response.json()["message"]["content"]).strip()
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            raise LLMProviderError(f"Ollama image request failed (is '{self.model}' a vision model?): {exc}") from exc
 
     def generate_stream(
         self,
         messages: list[ChatMessage],
         temperature: float = 0.7,
     ) -> Iterator[str]:
-        formatted_messages = [
-            {"role": msg.role, "content": msg.content}
-            for msg in messages
-            if msg.role in ("system", "user", "assistant")
-        ]
-        payload = {
-            "model": self.model,
-            "messages": formatted_messages,
-            "stream": True,
-            "options": {"temperature": temperature},
-        }
+        for event in self.stream_events(messages, tools=None, temperature=temperature):
+            if isinstance(event, str):
+                yield event
+
+    def stream_events(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.7,
+    ) -> Iterator[str | BrainResponse]:
+        payload = self._build_payload(messages, tools, temperature, stream=True)
+        chunks: list[str] = []
+        calls: list[ToolCall] = []
         try:
             with httpx.Client(timeout=self.timeout_seconds, transport=self._transport) as client:
                 with client.stream("POST", f"{self.base_url}/api/chat", json=payload) as response:
@@ -141,12 +169,15 @@ class OllamaProvider(LLMProvider):
                         if not line:
                             continue
                         try:
-                            data = json.loads(line)
+                            message = json.loads(line).get("message") or {}
                         except ValueError:
                             continue
-                        chunk = (data.get("message") or {}).get("content")
-                        if chunk:
-                            yield str(chunk)
+                        calls.extend(self._parse_tool_calls(message.get("tool_calls") or [], offset=len(calls)))
+                        if message.get("content"):
+                            chunks.append(str(message["content"]))
+                            yield chunks[-1]
         except httpx.HTTPError as exc:
             self.last_error = f"Ollama stream failed: {exc}"
             raise LLMProviderError(self.last_error) from exc
+        self.last_error = None
+        yield BrainResponse(text="".join(chunks).strip(), tool_calls=calls, provider=self.name, model=self.model)

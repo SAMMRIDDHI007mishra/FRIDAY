@@ -44,7 +44,7 @@ class HardwareAbstractionLayer:
     def list_devices(self) -> list[dict[str, Any]]:
         """List registered devices and live connection status."""
         output: list[dict[str, Any]] = []
-        for dev, transport in self._devices.values():
+        for dev, transport in list(self._devices.values()):
             output.append(
                 {
                     "device_id": dev.device_id,
@@ -61,7 +61,7 @@ class HardwareAbstractionLayer:
         """Engage emergency stop immediately, blocking actuators and notifying connected devices."""
         self.estop_active = True
         results: list[HardwareResponse] = []
-        for dev, transport in self._devices.values():
+        for dev, transport in list(self._devices.values()):
             if not transport.is_connected():
                 results.append(
                     HardwareResponse(
@@ -92,6 +92,14 @@ class HardwareAbstractionLayer:
                     )
                 )
         return results
+
+    def unregister_device(self, device_id: str) -> bool:
+        """Disconnect and forget a device. Returns False if it was not registered."""
+        entry = self._devices.pop(device_id, None)
+        if entry is None:
+            return False
+        entry[1].disconnect()
+        return True
 
     def clear_emergency_stop(self) -> None:
         """Explicitly release the emergency stop latch."""

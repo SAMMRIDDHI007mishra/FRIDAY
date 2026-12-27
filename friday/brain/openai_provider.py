@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -219,24 +220,55 @@ class OpenAIProvider(LLMProvider):
             model=str(data.get("model") or self.model),
         )
 
+    def describe_image(self, image_jpeg: bytes, prompt: str) -> str:
+        if not self.is_available():
+            raise LLMProviderError("OPENAI_API_KEY is not configured.")
+        data_url = "data:image/jpeg;base64," + base64.b64encode(image_jpeg).decode("ascii")
+        content = [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": data_url}}]
+        try:
+            with httpx.Client(timeout=45.0, transport=self._transport) as client:
+                response = client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers=self._headers(),
+                    json={"model": self.model, "messages": [{"role": "user", "content": content}]},
+                )
+            response.raise_for_status()
+            return str(response.json()["choices"][0]["message"]["content"] or "").strip()
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise LLMProviderError(_sanitize_error(f"OpenAI image request failed: {exc}", self._api_key)) from exc
+
     def generate_stream(
         self,
         messages: list[ChatMessage],
         temperature: float = 0.7,
     ) -> Iterator[str]:
+        for event in self.stream_events(messages, tools=None, temperature=temperature):
+            if isinstance(event, str):
+                yield event
+
+    def stream_events(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.7,
+    ) -> Iterator[str | BrainResponse]:
         if not self.is_available():
             raise LLMProviderError("OPENAI_API_KEY is not configured.")
 
         url = f"{self.base_url}/chat/completions"
-        payload = self._build_payload(messages, tools=None, temperature=temperature, stream=True)
+        payload = self._build_payload(messages, tools=tools, temperature=temperature, stream=True)
+        chunks: list[str] = []
+        # Tool calls arrive as fragments keyed by index; arguments are concatenated JSON text.
+        partial_calls: dict[int, dict[str, str]] = {}
         try:
             with httpx.Client(timeout=self.timeout_seconds, transport=self._transport) as client:
                 with client.stream("POST", url, headers=self._headers(), json=payload) as response:
                     if response.status_code >= 400:
                         body = response.read().decode("utf-8", "ignore")[:240]
-                        raise LLMProviderError(
-                            _sanitize_error(f"OpenAI stream error ({response.status_code}): {body}", self._api_key)
-                        )
+                        err = _sanitize_error(f"OpenAI stream error ({response.status_code}): {body}", self._api_key)
+                        self.connected = False
+                        self.last_error = err
+                        raise LLMProviderError(err)
                     for line in response.iter_lines():
                         if not line or not line.startswith("data:"):
                             continue
@@ -250,13 +282,37 @@ class OpenAIProvider(LLMProvider):
                         choices = data.get("choices") or []
                         if not choices:
                             continue
-                        delta = (choices[0].get("delta") or {}).get("content")
-                        if delta:
-                            yield str(delta)
-            self.connected = True
-            self.last_error = None
+                        delta = choices[0].get("delta") or {}
+                        if delta.get("content"):
+                            chunks.append(str(delta["content"]))
+                            yield chunks[-1]
+                        for pos, frag in enumerate(delta.get("tool_calls") or []):
+                            idx = frag.get("index")
+                            call = partial_calls.setdefault(pos if idx is None else int(idx), {"id": "", "name": "", "args": ""})
+                            fn = frag.get("function") or {}
+                            call["id"] = str(frag.get("id") or call["id"])
+                            call["name"] = str(fn.get("name") or call["name"])
+                            call["args"] += str(fn.get("arguments") or "")
         except httpx.HTTPError as exc:
             err = _sanitize_error(f"OpenAI stream failed: {exc}", self._api_key)
             self.connected = False
             self.last_error = err
             raise LLMProviderError(err) from exc
+
+        self.connected = True
+        self.last_error = None
+        calls: list[ToolCall] = []
+        for idx, call in sorted(partial_calls.items()):
+            try:
+                args = json.loads(call["args"] or "{}")
+            except ValueError:
+                args = {}
+            if call["name"]:
+                calls.append(
+                    ToolCall(
+                        id=call["id"] or f"openai_{idx}_{call['name']}",
+                        name=call["name"],
+                        arguments=args if isinstance(args, dict) else {},
+                    )
+                )
+        yield BrainResponse(text="".join(chunks).strip(), tool_calls=calls, provider=self.name, model=self.model)

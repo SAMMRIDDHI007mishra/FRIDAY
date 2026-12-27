@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import logging
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -20,6 +20,30 @@ from friday.tools.base import (
 logger = logging.getLogger(__name__)
 
 ConfirmationCallback = Callable[[ToolDefinition, dict[str, Any]], bool]
+
+
+class _ToolTimeout(Exception):
+    """Internal marker: distinct from TimeoutErrors raised by a tool's own network calls."""
+
+
+def _run_with_timeout(handler: Callable[..., ToolResult], args: dict[str, Any], timeout: float) -> ToolResult:
+    """Run a handler on a daemon thread so a hung tool can never block the caller or process exit."""
+    outcome: dict[str, Any] = {}
+
+    def _target() -> None:
+        try:
+            outcome["result"] = handler(**args)
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the calling thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=_target, name="friday-tool", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if "error" in outcome:
+        raise outcome["error"]
+    if "result" not in outcome:
+        raise _ToolTimeout
+    return outcome["result"]
 
 
 class ToolRegistry:
@@ -176,22 +200,17 @@ class ToolRegistry:
                 {"tool": tool.name, "permission": tool.permission.value, "arguments": dict(args)},
             )
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(tool.handler, **args)
-                result = future.result(timeout=tool.timeout_seconds)
-        except concurrent.futures.TimeoutError:
+            result = _run_with_timeout(tool.handler, args, tool.timeout_seconds)
+        except _ToolTimeout:
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             result = ToolResult(
                 success=False,
                 output="",
                 verified=False,
-                error=f"Tool '{tool.name}' timed out after {tool.timeout_seconds:.1f}s.",
+                error=f"Tool '{tool.name}' timed out after {tool.timeout_seconds:.1f}s (it may still be finishing in the background).",
                 duration_ms=elapsed_ms,
             )
-            self._history.append(
-                ToolExecutionRecord.create(tool.name, tool.permission, args, True, result)
-            )
-            return result
+            return self._finish(tool, args, result)
         except Exception as exc:  # noqa: BLE001 - isolate tool crashes from core engine
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             logger.exception("Tool '%s' raised an exception", tool.name)
@@ -202,10 +221,7 @@ class ToolRegistry:
                 error=f"Tool '{tool.name}' failed: {exc}",
                 duration_ms=elapsed_ms,
             )
-            self._history.append(
-                ToolExecutionRecord.create(tool.name, tool.permission, args, True, result)
-            )
-            return result
+            return self._finish(tool, args, result)
 
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         verified = result.verified
@@ -222,6 +238,10 @@ class ToolRegistry:
             data=result.data,
             duration_ms=round(elapsed_ms, 2),
         )
+        return self._finish(tool, args, final_result)
+
+    def _finish(self, tool: ToolDefinition, args: dict[str, Any], final_result: ToolResult) -> ToolResult:
+        """Record the audit entry and announce completion for every executed tool, including failures."""
         self._history.append(
             ToolExecutionRecord.create(tool.name, tool.permission, args, True, final_result)
         )

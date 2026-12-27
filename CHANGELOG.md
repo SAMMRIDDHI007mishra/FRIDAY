@@ -1,5 +1,16 @@
 # Changelog
 
+## [v2.0] - 2026-12-27
+### Added
+- Redesigned workstation: conversation-first layout, dock and panels, live presence, command palette, light/dark themes, phone layout, bundled Google Sans Flex (SIL OFL).
+- Document search with citations, meaning-based memory search, daily briefing, iCal calendar, weather, MCP servers, opt-in AI vision, and a Windows tray app.
+- Replies stream with live tool steps and are spoken sentence by sentence.
+### Changed
+- The UI receives changes over one SSE connection (`/api/live`) instead of polling; camera analysis runs in a background worker, and only while watched.
+### Fixed
+- Other websites could call the local API, including clearing the emergency stop.
+- Tool timeouts did not stop waiting; restarting voice left old threads running; "in 30m" and unreadable due dates were silently dropped; times were shown in UTC; bad input returned HTML error pages; loading the page opened every webcam.
+
 ## [v1.3] - 2026-12-16
 ### Added
 - Unified local Flask Workstation UI (`friday/ui/`) launched via `python main.py --web`.

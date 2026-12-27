@@ -47,4 +47,8 @@ FRIDAY is engineered as a **layered, modular AI operating system** rather than a
 * **`friday/vision/`**: Privacy-first local pipeline (`camera_active=False` at startup, zero continuous video recording), OpenCV Haar cascade baseline, geometric 21-point hand gesture classification, `solvePnP` head pose estimation, and optional MediaPipe Tasks integration.
 * **`friday/hardware/`**: `HardwareAbstractionLayer` mediating USB Serial and MQTT commands through allowlists, configurable `SafetyLimits`, threshold alerts, confirmation gates, and latched `ESTOP`.
 * **`friday/agents/` & `friday/proactive/`**: Specialized domain agents coordinated by `AgentOrchestrator` with mandatory `VerificationAgent` auditing, plus opt-in `ProactiveMonitor`.
-* **`friday/ui/`**: Local Flask server exposing REST endpoints directly wired to live subsystem state.
+* **`friday/ui/`**: Local Flask server wired to live subsystem state. `security.py` holds the cross-site guard and input validation; `/api/live` pushes changes over SSE; `static/js/` holds plain ES modules (`core`, `presence`, `chat`, `panels`, `app`).
+* **`friday/knowledge/`**: SQLite FTS5 document index, fused with embeddings when available.
+* **`friday/briefing.py`**: Weather, calendar, tasks and reminders. A failing source becomes a note.
+* **`friday/tools/mcp_client.py`**: External MCP servers exposed through the permissioned registry.
+* **`friday/desktop.py`**: Windows tray icon, app window and global hotkey.

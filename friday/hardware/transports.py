@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
@@ -63,6 +64,7 @@ class SerialTransport(DeviceTransport):
         self.port = port
         self.baudrate = baudrate
         self._serial = None
+        self._lock = threading.Lock()
 
     def connect(self) -> None:
         import serial
@@ -83,11 +85,12 @@ class SerialTransport(DeviceTransport):
         if not self.is_connected():
             raise ConnectionError(f"Serial port '{self.port}' is not connected.")
         assert self._serial is not None
-        self._serial.timeout = timeout_seconds
         payload = (line.strip() + "\n").encode("utf-8")
-        self._serial.write(payload)
-        self._serial.flush()
-        raw = self._serial.readline()
+        with self._lock:  # Keep each request paired with its own reply across threads.
+            self._serial.timeout = timeout_seconds
+            self._serial.write(payload)
+            self._serial.flush()
+            raw = self._serial.readline()
         return raw.decode("utf-8", errors="replace").strip()
 
 

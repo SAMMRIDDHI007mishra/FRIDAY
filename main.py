@@ -218,8 +218,8 @@ def run_voice(mode_name: str = "push_to_talk") -> None:
         engine.shutdown()
 
 
-def run_web(host: str = "127.0.0.1", port: int = 5000) -> None:
-    """Launch FRIDAY's local workstation web interface."""
+def run_web(host: str = "127.0.0.1", port: int = 5000, desktop: bool = False) -> None:
+    """Launch FRIDAY's local workstation, optionally as a tray app with its own window."""
     from friday.audio import VoiceSubsystem
     from friday.hardware import HardwareAbstractionLayer
     from friday.ui import create_workstation_app
@@ -229,17 +229,36 @@ def run_web(host: str = "127.0.0.1", port: int = 5000) -> None:
     hal = HardwareAbstractionLayer()
     engine = FridayEngine(vision=vision, hal=hal, start_scheduler=True)
     vision.event_bus = engine.event_bus
-    _print_brain_banner(engine)
+    # Checking the AI provider can take seconds; the UI should not wait for it.
+    threading.Thread(target=_print_brain_banner, args=(engine,), daemon=True).start()
     voice = VoiceSubsystem(engine=engine)
     if hasattr(voice.stt, "warmup"):
         threading.Thread(target=voice.stt.warmup, daemon=True).start()
 
-    app = create_workstation_app(engine=engine, vision=vision, hal=hal, voice=voice)
+    app = create_workstation_app(engine=engine, vision=vision, hal=hal, voice=voice, allowed_hosts=(host,))
     print(f"FRIDAY Workstation UI running at http://{host}:{port}")
     try:
-        app.run(host=host, port=port, debug=False, threaded=True)
+        if desktop:
+            from werkzeug.serving import make_server
+
+            from friday.desktop import TrayApp, open_app_window
+
+            url = f"http://127.0.0.1:{port}/"
+            server = make_server("127.0.0.1", port, app, threaded=True)
+            server.daemon_threads = True
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+
+            def _show() -> None:
+                open_app_window(url, engine.assistant_name)
+
+            _show()
+            print("Running in the system tray. Ctrl+Alt+Space opens FRIDAY.")
+            TrayApp(engine.assistant_name, _show).run()
+        else:
+            app.run(host=host, port=port, debug=False, threaded=True)
     finally:
         voice.stop_listening()
+        vision.stop_camera()
         engine.shutdown()
 
 
@@ -250,6 +269,7 @@ def main(argv: list[str] | None = None) -> None:
 
     parser = argparse.ArgumentParser(description="FRIDAY Personal AI Assistant")
     parser.add_argument("--web", action="store_true", help="Launch the local Flask workstation UI.")
+    parser.add_argument("--desktop", action="store_true", help="Run as a Windows tray app with its own window.")
     parser.add_argument("--voice", action="store_true", help="Launch FRIDAY in voice-first mode.")
     parser.add_argument(
         "--voice-mode",
@@ -261,8 +281,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=5000, help="Port for --web mode (default: 5000).")
     args = parser.parse_args(argv)
 
-    if args.web:
-        run_web(host=args.host, port=args.port)
+    if args.web or args.desktop:
+        run_web(host=args.host, port=args.port, desktop=args.desktop)
     elif args.voice:
         run_voice(mode_name=args.voice_mode)
     else:

@@ -125,8 +125,11 @@ class UnifiedWindowsTTS(TTSBackend):
         self._last_error: str | None = None
         self._last_backend: str = "sapi5"
 
-        # Single serialized playback worker prevents overlapping speech and COM thread churn
-        self._queue: queue.Queue[tuple[int, str]] = queue.Queue(maxsize=4)
+        # Two serialized stages: the next sentence is synthesized while the current one plays,
+        # so streamed replies have no gap between sentences and speech never overlaps.
+        self._queue: queue.Queue[tuple[int, str]] = queue.Queue()
+        self._play_queue: queue.Queue[tuple[int, np.ndarray, int]] = queue.Queue(maxsize=2)
+        self._pending = 0
         self._worker_started = False
         self._worker_thread: threading.Thread | None = None
         self._shutdown = False
@@ -144,6 +147,7 @@ class UnifiedWindowsTTS(TTSBackend):
                     daemon=True,
                 )
                 self._worker_thread.start()
+                threading.Thread(target=self._play_loop, name="friday-tts-player", daemon=True).start()
 
     @property
     def last_backend(self) -> str:
@@ -217,19 +221,21 @@ class UnifiedWindowsTTS(TTSBackend):
         with self._lock:
             self._generation += 1
             self._interrupt.set()
+            self._pending = 0
+            self._speaking.clear()
             stream = self._active_stream
             # Drain any pending utterances so stale text never replays
-            while True:
-                try:
-                    self._queue.get_nowait()
-                except queue.Empty:
-                    break
+            for pending in (self._queue, self._play_queue):
+                while True:
+                    try:
+                        pending.get_nowait()
+                    except queue.Empty:
+                        break
         if stream is not None:
             try:
                 stream.abort()
             except Exception:  # noqa: BLE001
                 pass
-        self._speaking.clear()
 
     def shutdown(self) -> None:
         self._shutdown = True
@@ -451,32 +457,83 @@ class UnifiedWindowsTTS(TTSBackend):
             if gen_id == self._generation:
                 self._speaking.clear()
 
+    def _mark_finished(self, gen_id: int) -> None:
+        with self._lock:
+            if gen_id == self._generation:
+                self._pending = max(0, self._pending - 1)
+                if self._pending == 0:
+                    self._speaking.clear()
+
     def _worker_loop(self) -> None:
+        """Stage 1: turn queued sentences into audio."""
         while not self._shutdown:
             try:
                 gen_id, clean_text = self._queue.get(timeout=0.3)
             except queue.Empty:
                 continue
-            if gen_id != self._generation or self._interrupt.is_set():
+            if gen_id != self._generation:
                 continue
-            self._run_utterance(clean_text, gen_id)
+            try:
+                pcm, sr = self._synthesize(clean_text)
+            except Exception as exc:  # noqa: BLE001
+                self._last_error = f"TTS error: {exc}"
+                logger.warning("TTS synthesis error: %s", exc)
+                self._mark_finished(gen_id)
+                continue
+            while gen_id == self._generation and not self._shutdown:
+                try:
+                    self._play_queue.put((gen_id, pcm, sr), timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+
+    def _play_loop(self) -> None:
+        """Stage 2: play synthesized audio in order."""
+        while not self._shutdown:
+            try:
+                gen_id, pcm, sr = self._play_queue.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            if gen_id != self._generation:
+                continue
+            try:
+                self._play_pcm(pcm, sr, gen_id)
+            except Exception as exc:  # noqa: BLE001
+                self._last_error = f"TTS error: {exc}"
+                logger.warning("TTS playback error: %s", exc)
+            finally:
+                self._mark_finished(gen_id)
+
+    def begin_reply(self) -> int:
+        """Interrupt current speech and open a new reply; returns its token for enqueue()."""
+        self.stop()
+        with self._lock:
+            self._interrupt.clear()
+            return self._generation
+
+    def enqueue(self, text: str, reply_id: int) -> bool:
+        """Queue one sentence of a reply. Ignored once that reply was interrupted."""
+        clean = sanitize_speech_text(text)
+        if not clean:
+            return True
+        self._ensure_worker()
+        with self._lock:
+            if reply_id != self._generation:
+                return False
+            self._pending += 1
+            self._speaking.set()
+            self._queue.put_nowait((reply_id, clean))
+        return True
 
     def speak(self, text: str, blocking: bool = False) -> None:
         clean = sanitize_speech_text(text)
         if not clean:
             return
-        self.stop()
-        with self._lock:
-            self._interrupt.clear()
-            gen_id = self._generation
+        reply_id = self.begin_reply()
         if blocking:
-            self._run_utterance(clean, gen_id)
-            return
-        self._ensure_worker()
-        try:
-            self._queue.put_nowait((gen_id, clean))
-        except queue.Full:
-            pass
+            self._run_utterance(clean, reply_id)
+        else:
+            self.enqueue(clean, reply_id)
 
 
 class Pyttsx3TTS(UnifiedWindowsTTS):

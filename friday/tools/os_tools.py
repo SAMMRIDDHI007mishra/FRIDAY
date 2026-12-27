@@ -86,6 +86,8 @@ _KNOWN_APP_PATHS: dict[str, tuple[Path, ...]] = {
     ),
 }
 
+psutil.cpu_percent(interval=None)
+
 _BLOCKED_FILENAMES = {".env", ".git", "id_rsa", "id_ed25519"}
 
 
@@ -102,7 +104,11 @@ def _eval_math_node(node: ast.AST) -> float | int:
         right = _eval_math_node(node.right)
         if isinstance(node.op, ast.Pow) and abs(right) > 1000:
             raise ValueError("Exponent exceeds safe calculation limit.")
-        return _BINARY_OPS[type(node.op)](_eval_math_node(node.left), right)
+        left = _eval_math_node(node.left)
+        if isinstance(node.op, ast.Pow) and isinstance(left, int) and isinstance(right, int):
+            if left.bit_length() * abs(right) > 10_000:
+                raise ValueError("Result exceeds safe calculation limit.")
+        return _BINARY_OPS[type(node.op)](left, right)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         func = _SAFE_MATH_FUNCS.get(node.func.id)
         if func is None:
@@ -136,7 +142,8 @@ def safe_calculate(expression: str) -> ToolResult:
 
 def get_system_status() -> ToolResult:
     """Retrieve CPU, RAM, disk, and battery metrics via psutil."""
-    cpu_percent = psutil.cpu_percent(interval=0.1)
+    # Non-blocking: measures load since the previous call (primed at import).
+    cpu_percent = psutil.cpu_percent(interval=None)
     mem = psutil.virtual_memory()
     disk = psutil.disk_usage(str(Path.cwd().anchor or Path.cwd()))
     battery = psutil.sensors_battery()

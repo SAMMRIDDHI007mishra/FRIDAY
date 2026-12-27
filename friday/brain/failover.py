@@ -118,11 +118,31 @@ class FailoverProvider(LLMProvider):
         self.last_error = "; ".join(errors) if errors else "All LLM providers unavailable."
         raise LLMProviderError(self.last_error)
 
+    def describe_image(self, image_jpeg: bytes, prompt: str) -> str:
+        errors: list[str] = []
+        for provider in self.providers:
+            if provider.is_available():
+                try:
+                    return provider.describe_image(image_jpeg, prompt)
+                except LLMProviderError as exc:
+                    errors.append(str(exc))
+        raise LLMProviderError("; ".join(errors) or "No AI model can look at images right now.")
+
     def generate_stream(
         self,
         messages: list[ChatMessage],
         temperature: float = 0.7,
     ) -> Iterator[str]:
+        for event in self.stream_events(messages, tools=None, temperature=temperature):
+            if isinstance(event, str):
+                yield event
+
+    def stream_events(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.7,
+    ) -> Iterator[str | BrainResponse]:
         if not self.providers:
             raise LLMProviderError("No LLM providers configured.")
 
@@ -134,14 +154,14 @@ class FailoverProvider(LLMProvider):
                 continue
             emitted = False
             try:
-                for chunk in provider.generate_stream(messages, temperature=temperature):
+                for event in provider.stream_events(messages, tools=tools, temperature=temperature):
                     emitted = True
-                    yield chunk
+                    yield event
                 self._active_index = idx
                 self.last_error = None
                 return
             except LLMProviderError as exc:
-                if emitted:
+                if emitted:  # Part of the answer is already on screen; switching now would repeat it.
                     raise
                 logger.warning("Streaming provider '%s' failed (%s); trying fallback.", provider.name, exc)
                 errors.append(f"{provider.name}: {exc}")

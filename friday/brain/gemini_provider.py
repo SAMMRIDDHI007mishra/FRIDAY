@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import time
@@ -247,19 +248,14 @@ class GeminiProvider(LLMProvider):
             model=model_name,
         )
 
-    def _generate_via_sdk(
-        self,
-        model_name: str,
+    @staticmethod
+    def _build_sdk_request(
         messages: list[ChatMessage],
         tools: list[dict[str, Any]] | None,
         temperature: float,
-    ) -> BrainResponse:
-        import base64
-
-        from google.genai import errors as genai_errors
+    ) -> tuple[list[Any], Any]:
         from google.genai import types
 
-        client = self._get_sdk_client()
         system_parts: list[str] = []
         contents: list[types.Content] = []
 
@@ -317,6 +313,43 @@ class GeminiProvider(LLMProvider):
             temperature=temperature,
             tools=tool_objs,
         )
+        return contents, config
+
+    @staticmethod
+    def _parse_sdk_parts(parts: list[Any], offset: int = 0) -> tuple[list[str], list[ToolCall]]:
+        text_chunks: list[str] = []
+        tool_calls: list[ToolCall] = []
+        for idx, part in enumerate(parts, start=offset):
+            if getattr(part, "thought", False):
+                continue
+            if getattr(part, "text", None):
+                text_chunks.append(str(part.text))
+            fc = getattr(part, "function_call", None)
+            if fc is not None:
+                sig = getattr(part, "thought_signature", None)
+                if isinstance(sig, (bytes, bytearray)):
+                    sig = base64.b64encode(sig).decode("ascii")
+                tool_calls.append(
+                    ToolCall(
+                        id=str(getattr(fc, "id", None) or f"gemini_{idx}_{fc.name}"),
+                        name=str(fc.name),
+                        arguments=dict(fc.args or {}),
+                        thought_signature=str(sig) if sig else None,
+                    )
+                )
+        return text_chunks, tool_calls
+
+    def _generate_via_sdk(
+        self,
+        model_name: str,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None,
+        temperature: float,
+    ) -> BrainResponse:
+        from google.genai import errors as genai_errors
+
+        client = self._get_sdk_client()
+        contents, config = self._build_sdk_request(messages, tools, temperature)
 
         try:
             response = client.models.generate_content(
@@ -337,28 +370,7 @@ class GeminiProvider(LLMProvider):
         if not candidates or not getattr(candidates[0], "content", None):
             raise LLMProviderError("Gemini API returned no response candidates.")
 
-        parts = candidates[0].content.parts or []
-        text_chunks: list[str] = []
-        tool_calls: list[ToolCall] = []
-
-        for idx, part in enumerate(parts):
-            if getattr(part, "thought", False):
-                continue
-            if getattr(part, "text", None):
-                text_chunks.append(str(part.text))
-            fc = getattr(part, "function_call", None)
-            if fc is not None:
-                sig = getattr(part, "thought_signature", None)
-                sig_b64 = base64.b64encode(sig).decode("ascii") if isinstance(sig, (bytes, bytearray)) else (str(sig) if sig else None)
-                tool_calls.append(
-                    ToolCall(
-                        id=str(getattr(fc, "id", None) or f"gemini_{idx}_{fc.name}"),
-                        name=str(fc.name),
-                        arguments=dict(fc.args or {}),
-                        thought_signature=sig_b64,
-                    )
-                )
-
+        text_chunks, tool_calls = self._parse_sdk_parts(candidates[0].content.parts or [])
         return BrainResponse(
             text="\n".join(text_chunks).strip(),
             tool_calls=tool_calls,
@@ -428,73 +440,97 @@ class GeminiProvider(LLMProvider):
         assert last_exc is not None
         raise last_exc
 
+    def describe_image(self, image_jpeg: bytes, prompt: str) -> str:
+        if not self.is_available():
+            raise LLMProviderError("GEMINI_API_KEY is not configured.")
+        parts = [
+            {"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(image_jpeg).decode("ascii")}},
+            {"text": prompt},
+        ]
+        try:
+            with httpx.Client(timeout=45.0, transport=self._transport) as client:
+                response = client.post(
+                    f"{GEMINI_API_BASE}/models/{self.model}:generateContent",
+                    headers={"x-goog-api-key": self._api_key},
+                    json={"contents": [{"role": "user", "parts": parts}]},
+                )
+            response.raise_for_status()
+            found = response.json()["candidates"][0]["content"]["parts"]
+            return "".join(p.get("text", "") for p in found if not p.get("thought")).strip()
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise LLMProviderError(_sanitize_error(f"Gemini image request failed: {exc}", self._api_key)) from exc
+
     def generate_stream(
         self,
         messages: list[ChatMessage],
         temperature: float = 0.7,
     ) -> Iterator[str]:
-        """Yield text chunks incrementally using the official google-genai streaming API."""
+        for event in self.stream_events(messages, tools=None, temperature=temperature):
+            if isinstance(event, str):
+                yield event
+
+    def stream_events(
+        self,
+        messages: list[ChatMessage],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.7,
+    ) -> Iterator[str | BrainResponse]:
+        """Stream text and collect tool calls using the official google-genai streaming API."""
         if not self.is_available():
             raise LLMProviderError("GEMINI_API_KEY is not configured.")
         if self._transport is not None:
-            res = self.generate(messages, tools=None, temperature=temperature)
+            res = self.generate(messages, tools=tools, temperature=temperature)
             if res.text:
                 yield res.text
+            yield res
             return
 
         from google.genai import errors as genai_errors
-        from google.genai import types
 
         client = self._get_sdk_client()
-        system_parts = [m.content for m in messages if m.role == "system" and m.content]
-        contents = [
-            types.Content(
-                role="model" if m.role == "assistant" else "user",
-                parts=[types.Part.from_text(text=m.content)],
-            )
-            for m in messages
-            if m.role in ("user", "assistant") and m.content
-        ]
-        config = types.GenerateContentConfig(
-            system_instruction="\n\n".join(system_parts) if system_parts else None,
-            temperature=temperature,
-        )
-
+        contents, config = self._build_sdk_request(messages, tools, temperature)
         models_to_try = [self.model] + [m for m in FALLBACK_GEMINI_MODELS if m != self.model]
-        last_exc: Exception | None = None
-        for idx, candidate_model in enumerate(models_to_try):
-            emitted = False
+        attempts = [(models_to_try[0], True)] + [(m, False) for m in models_to_try[1:]]
+        position = 0
+        while position < len(attempts):
+            candidate, may_retry = attempts[position]
+            chunks: list[str] = []
+            calls: list[ToolCall] = []
+            seen_parts = 0
             try:
-                for chunk in client.models.generate_content_stream(
-                    model=candidate_model,
-                    contents=contents,
-                    config=config,
-                ):
-                    text = getattr(chunk, "text", None)
-                    if text:
-                        emitted = True
-                        yield str(text)
-                if idx > 0 and candidate_model != self.model:
-                    prev = self.model
-                    self.model = candidate_model
-                    self.model_notice = f"Configured model '{prev}' was unavailable; switched to '{candidate_model}'."
-                self.connected = True
-                self.last_error = None
-                return
-            except genai_errors.APIError as exc:
-                err_msg = _sanitize_error(str(exc.message or exc), self._api_key)
-                status = getattr(exc, "code", None)
-                last_exc = LLMProviderError(f"Gemini stream error ({status}): {err_msg}")
-                if not emitted and _is_model_unavailable_error(status, err_msg) and idx + 1 < len(models_to_try):
-                    continue
+                for chunk in client.models.generate_content_stream(model=candidate, contents=contents, config=config):
+                    candidates = getattr(chunk, "candidates", None) or []
+                    content = getattr(candidates[0], "content", None) if candidates else None
+                    parts = getattr(content, "parts", None) or []
+                    texts, new_calls = self._parse_sdk_parts(parts, offset=seen_parts)
+                    seen_parts += len(parts)
+                    calls.extend(new_calls)
+                    for text in texts:
+                        chunks.append(text)
+                        yield text
+            except Exception as exc:  # noqa: BLE001 - normalized to LLMProviderError
+                is_api = isinstance(exc, genai_errors.APIError)
+                status = getattr(exc, "code", None) if is_api else None
+                detail = _sanitize_error(str(getattr(exc, "message", None) or exc), self._api_key)
+                if not chunks:
+                    if may_retry and _is_transient_error(status, detail):
+                        attempts[position] = (candidate, False)
+                        time.sleep(0.6)
+                        continue
+                    if _is_model_unavailable_error(status, detail) and position + 1 < len(attempts):
+                        position += 1
+                        continue
                 self.connected = False
-                self.last_error = str(last_exc)
-                raise last_exc from exc
-            except Exception as exc:  # noqa: BLE001
-                last_exc = LLMProviderError(_sanitize_error(f"Gemini stream failed: {exc}", self._api_key))
-                self.connected = False
-                self.last_error = str(last_exc)
-                raise last_exc from exc
+                self.last_error = f"Gemini stream error ({status}): {detail}" if is_api else f"Gemini stream failed: {detail}"
+                raise LLMProviderError(self.last_error) from exc
 
-        if last_exc is not None:
-            raise last_exc
+            if not chunks and not calls:
+                self.last_error = "Gemini returned an empty response (it may have been blocked)."
+                raise LLMProviderError(self.last_error)
+            if candidate != self.model:
+                self.model_notice = f"Configured model '{self.model}' was unavailable; switched to '{candidate}'."
+                self.model = candidate
+            self.connected = True
+            self.last_error = None
+            yield BrainResponse(text="".join(chunks).strip(), tool_calls=calls, provider=self.name, model=candidate)
+            return
